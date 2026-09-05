@@ -30,6 +30,12 @@
 
 `Agent MCP protocol` 是协议测试，不生成桌面安装包；`Full Flutter CI`、`Flutter Nightly Build` 和标签发布工作流沿用上游构建，默认不包含 MCP，不应作为 MCP 产物下载入口。
 
+### 服务器与中继配置
+
+本 fork 不内置任何私有 ID 或中继服务器，也不对 `libs/hbb_common` 子模块的默认服务器配置打补丁，保持与官方 RustDesk 一致的默认行为。如需使用自建服务器，请在客户端「设置 → 网络」中自行填写 ID 服务器、中继服务器与公钥。
+
+在 MCP 桌面版的「设置 → 网络」开启「强制走中继连接」可跳过直连探测，关闭则恢复自动连接（优先尝试直连，失败后再回退中继）。开关会保存显式 `Y` 或 `N`，重启后保持选择；切换对后续新建会话生效，已有会话需关闭后重新连接。单个设备已保存的强制中继选项、ID 后缀 `/r` 和代理限制仍然有效。
+
 ### 与正在使用的 macOS 版本隔离测试
 
 Actions 手动运行时勾选 `isolated_macos`，或在 Mac 上执行 `python3 build.py --flutter --mcp --mcp-isolated`，会生成独立的 `RustDeskMCPTest.app`。此开关仅支持 macOS，普通 `--mcp` 构建不改变身份。
