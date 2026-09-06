@@ -160,6 +160,8 @@ uv run --with mcp==1.28.1 --python 3.12 python tools/mcp/sdk_interop.py libs/age
 
 原生验证：生成完整桥接后运行 `cargo check --locked --features mcp --lib`，并用 `cargo check --locked --features flutter --lib` 检查 feature-off 路径。Flutter 对新增设置页运行静态分析。
 
+默认中继策略回归：运行 `cargo test --locked --features mcp --lib client::relay_policy_tests`。测试在独立子进程中覆盖五种会话类型、显式中继与全局策略的组合，并用 loopback 模拟服务器返回直连地址和中继拒绝，确认不会发起直连或回退直连；不连接真实远端。
+
 2026-09-06 本机验证记录（macOS arm64）：整合上游 WebRTC 更新后，`cargo build --locked --features mcp --lib` 成功生成 ARM64 Debug 动态库，MCP 关闭时的 Flutter 原生检查通过。独立 Rust 测试 13 项在 Rust 1.75.0 和 1.98.1 上通过，独立 crate 严格 Clippy 通过；Python 测试 5 项与官方 SDK 两种传输测试通过。Flutter 3.24.5 新设置组件零诊断，既有设置页只有原有 5 条 info。
 
 此前全依赖 Clippy 被 enigo `recursive_format_impl` 和 scrap `uninit_assumed_init` 阻塞；经授权分别修复并独立提交后，`cargo clippy --locked --features mcp --lib` 通过，仍有既有警告。enigo 的 5 项 DSL 测试（含新增错误格式化回归测试）通过。没有生成完整应用或签名安装包，也未完成真实远端设备联调及 Actions 多平台客户端打包验证。
