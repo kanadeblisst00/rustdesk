@@ -236,7 +236,7 @@ uv run --with mcp==1.28.1 --python 3.12 python tools/mcp/sdk_interop.py libs/age
 
 热键回归：`cargo test --locked --features mcp --lib agent_mcp::desktop::hotkey::tests`，覆盖 `Meta+r`、`Ctrl+c`、`Ctrl+Shift+c`、`Alt+Tab`、单键、其他平台及部分失败后的按键释放。测试检查真实输入入口产生的协议消息，不注入本地键盘。真实 Windows 验收还需确认 `Meta+r` 打开“运行”窗口，再用 Escape 关闭，不能仅以 `queued:true` 或开始菜单出现判定成功。
 
-默认中继策略回归：运行 `cargo test --locked --features mcp --lib client::relay_policy_tests`。测试在独立子进程中覆盖五种会话类型、显式中继与全局策略的组合，并用 loopback 模拟服务器返回直连地址和中继拒绝，确认不会发起直连或回退直连；不连接真实远端。
+连接策略回归：运行 `cargo test --locked --features mcp --lib client::relay_policy_tests`。测试在独立子进程中覆盖五种会话类型、显式中继与全局策略的组合，并用 loopback 分别确认强制模式不会发起直连、自动模式会在直连失败后请求中继；不连接真实远端。
 
 2026-09-06 本机验证记录（macOS arm64）：整合上游 WebRTC 更新后，`cargo build --locked --features mcp --lib` 成功生成 ARM64 Debug 动态库，MCP 关闭时的 Flutter 原生检查通过。独立 Rust 测试 13 项在 Rust 1.75.0 和 1.98.1 上通过，独立 crate 严格 Clippy 通过；Python 测试 5 项与官方 SDK 两种传输测试通过。Flutter 3.24.5 新设置组件零诊断，既有设置页只有原有 5 条 info。
 
