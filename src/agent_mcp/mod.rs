@@ -334,7 +334,11 @@ impl Backend for DesktopBackend {
             return process::call(id, &s, &state, name, args);
         }
         if matches!(name, "get_connection_info" | "list_displays") {
-            return Ok(success(session::info(id, &s)));
+            let mut info = session::info(id, &s);
+            if name == "get_connection_info" {
+                info["latest_quality"] = json!(state.events.latest_quality());
+            }
+            return Ok(success(info));
         }
         let queued_at = Instant::now();
         let _queued = if s.is_default() {

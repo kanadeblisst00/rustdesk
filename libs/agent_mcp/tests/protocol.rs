@@ -696,3 +696,52 @@ fn pixels_handle_bgra_stride_and_negative_display_origins() {
     );
     assert!(pixels::remote_point((0, 0), (1920, 1080), (1920, 0)).is_err());
 }
+
+#[test]
+fn telemetry_does_not_advance_or_evict_business_events() {
+    let events = Events::default();
+    events.push("override_file_confirm", json!({"id":1}));
+    for i in 0..1000 {
+        events.push("update_quality_status", json!({"sample":i}));
+    }
+    events.push("job_done", json!({"id":2}));
+    assert_eq!(events.cursor(), 2);
+    assert_eq!(events.latest_quality().unwrap()["sample"], 999);
+    let page = events.read(0, None, Duration::ZERO, || true).unwrap();
+    assert_eq!(page["truncated"], false);
+    assert_eq!(page["events"][0]["type"], "override_file_confirm");
+    assert_eq!(page["events"][1]["type"], "job_done");
+    events.push("connection_ready", json!({}));
+    assert_eq!(events.latest_quality(), None);
+}
+
+#[test]
+fn batch_schema_exposes_and_enforces_the_remote_action_arguments() {
+    let tools = catalog::tools();
+    let schema = &tools
+        .iter()
+        .find(|t| t["name"] == "execute_actions")
+        .unwrap()["inputSchema"];
+    let variants = schema["properties"]["actions"]["items"]["oneOf"]
+        .as_array()
+        .unwrap();
+    assert_eq!(variants.len(), 6);
+    for v in variants {
+        let args = &v["properties"]["arguments"];
+        assert_eq!(args["additionalProperties"], false);
+        assert!(args["properties"].get("session").is_none());
+        assert!(args["properties"].get("operation_id").is_none());
+    }
+    let validate = |args| {
+        catalog::validate(
+            schema,
+            &json!({"session":"s","actions":[{"name":"mouse_scroll","arguments":args}]}),
+            "args",
+        )
+    };
+    assert!(validate(json!({"x":1,"y":2,"dy":-100})).is_ok());
+    assert!(validate(json!({"x":1,"y":2,"dy":101}))
+        .unwrap_err()
+        .contains(".dy"));
+    assert!(validate(json!({"x":1,"y":2,"delta_y":1})).is_err());
+}

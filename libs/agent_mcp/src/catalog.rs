@@ -131,12 +131,45 @@ pub fn tools() -> Vec<Value> {
             vec![("cursor",integer(0,i64::MAX)),("event_type",string())],&[]),
         tool("wait_for_event","Wait up to 30 seconds for a matching session event after a cursor; returns timed_out explicitly.",true,true,
             vec![("cursor",integer(0,i64::MAX)),("event_type",string()),("timeout_ms",integer(0,30000))],&["cursor"]),
-        tool("execute_actions","Queue up to 20 observed desktop input/clipboard actions sequentially. delay_ms waits after a step (max 2000 per step, 10000 total). Optional expected_window checks foreground before each step; these are not atomic delivery guarantees. Stops on error with per-step queue results; screenshot_after attaches fresh screen evidence on success or failure. Never batch navigation to unseen controls or automatically retry uncertain sends.",true,false,
-            vec![("actions",json!({"type":"array","minItems":1,"maxItems":20,"items":object(vec![
-                ("name",choice(&["mouse_move","mouse_click","mouse_scroll","keyboard_input","keyboard_hotkey","clipboard_set"])),
-                ("arguments",json!({"type":"object"})),("delay_ms",integer(0,2000))],&["name","arguments"])})),
-                ("expected_window",string()),("screenshot_after",boolean()),("display",integer(0,63)),("timeout_ms",integer(100,10000))],&["actions"]),
     ];
+    let variants: Vec<_> = tools
+        .iter()
+        .filter(|tool| {
+            matches!(
+                tool["name"].as_str(),
+                Some(
+                    "mouse_move"
+                        | "mouse_click"
+                        | "mouse_scroll"
+                        | "keyboard_input"
+                        | "keyboard_hotkey"
+                        | "clipboard_set"
+                )
+            )
+        })
+        .map(|tool| {
+            let mut arguments = tool["inputSchema"].clone();
+            if let Some(properties) = arguments["properties"].as_object_mut() {
+                properties.remove("session");
+            }
+            if let Some(required) = arguments["required"].as_array_mut() {
+                required.retain(|key| key != "session");
+            }
+            object(
+                vec![
+                    ("name", json!({"type":"string","enum":[tool["name"]]})),
+                    ("arguments", arguments),
+                    ("delay_ms", integer(0, 2000)),
+                ],
+                &["name", "arguments"],
+            )
+        })
+        .collect();
+    tools.push(
+        tool("execute_actions","Queue up to 20 observed desktop input/clipboard actions sequentially. delay_ms waits after a step (max 2000 per step, 10000 total). Optional expected_window checks foreground before each step; these are not atomic delivery guarantees. Stops on error with per-step queue results; screenshot_after attaches fresh screen evidence on success or failure. Never batch navigation to unseen controls or automatically retry uncertain sends.",true,false,
+            vec![("actions",json!({"type":"array","minItems":1,"maxItems":20,"items":{"oneOf":variants}})),
+                ("expected_window",string()),("screenshot_after",boolean()),("display",integer(0,63)),("timeout_ms",integer(100,10000))],&["actions"])
+    );
     let observation = || {
         vec![
             ("display", integer(0, 63)),
@@ -223,6 +256,14 @@ fn local_tools(tools: &mut Vec<Value>) {
 
 pub fn validate(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
     let invalid = || format!("Invalid {path}");
+    if let Some(variants) = schema.get("oneOf").and_then(Value::as_array) {
+        // Batch alternatives have disjoint action names. Preserve field-specific errors.
+        let variant = variants
+            .iter()
+            .find(|v| v["properties"]["name"]["enum"][0] == value["name"])
+            .ok_or_else(|| format!("Invalid {path}.name"))?;
+        return validate(variant, value, path);
+    }
     if let Some(values) = schema.get("enum").and_then(Value::as_array) {
         if !values.contains(value) {
             return Err(invalid());

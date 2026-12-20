@@ -9,6 +9,7 @@ use std::{
 struct State {
     sequence: u64,
     events: VecDeque<Value>,
+    quality: Option<Value>,
 }
 
 #[derive(Default)]
@@ -20,6 +21,13 @@ pub struct Events {
 impl Events {
     pub fn push(&self, kind: &str, data: Value) {
         let mut state = self.state.lock().unwrap();
+        if kind == "update_quality_status" {
+            state.quality = Some(data);
+            return;
+        }
+        if kind == "connection_ready" {
+            state.quality = None;
+        }
         state.sequence += 1;
         let sequence = state.sequence;
         state
@@ -29,6 +37,10 @@ impl Events {
             state.events.pop_front();
         }
         self.changed.notify_all();
+    }
+
+    pub fn latest_quality(&self) -> Option<Value> {
+        self.state.lock().unwrap().quality.clone()
     }
 
     pub fn cursor(&self) -> u64 {
