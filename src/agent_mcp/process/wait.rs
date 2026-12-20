@@ -2,6 +2,27 @@ use super::store::{self, Store};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
+pub(super) fn after_start(store: &Store, mut job: Value, wait_ms: u64) -> Result<Value, String> {
+    if wait_ms == 0 {
+        return Ok(job);
+    }
+    let started = Instant::now();
+    let limit = Duration::from_millis(wait_ms.min(15000));
+    let id = job["job_id"].as_str().ok_or("Missing job_id")?.to_owned();
+    while !store::terminal(&job) && job["state"] != "unknown" && started.elapsed() < limit {
+        std::thread::sleep(Duration::from_millis(50).min(limit.saturating_sub(started.elapsed())));
+        job = store.status(&id)?;
+    }
+    if store::terminal(&job) {
+        match call(store, &json!({"job_id":id,"timeout_ms":0,"compact":true})) {
+            Ok(mut page) => job["output"] = page["output"].take(),
+            Err(error) => job["output_error"] = json!(error),
+        }
+    }
+    job["waited_ms"] = json!(started.elapsed().as_millis());
+    Ok(job)
+}
+
 pub(super) fn call(store: &Store, args: &Value) -> Result<Value, String> {
     let id = args["job_id"].as_str().ok_or("Missing job_id")?;
     let started = Instant::now();
@@ -43,7 +64,8 @@ pub(super) fn call(store: &Store, args: &Value) -> Result<Value, String> {
                 "offset":args[format!("{stream}_offset")].as_u64().unwrap_or(0),
                 "max_bytes":args["max_bytes"].as_u64().unwrap_or(16384).clamp(1,32768),
                 "encoding":args["encoding"].as_str().unwrap_or("auto"),
-                "include_base64":args["include_base64"].as_bool().unwrap_or(true)
+                "include_base64":args["include_base64"] == true,
+                "compact":args["compact"] == true
             });
         if let Some(lines) = args.get("tail_lines") {
             query.as_object_mut().ok_or("Invalid output query")?.remove("offset");

@@ -608,6 +608,11 @@ async fn long_polls_cannot_consume_control_request_capacity() {
         .await
         .unwrap();
     assert_eq!(overflow.status(), StatusCode::TOO_MANY_REQUESTS);
+    for name in ["run_process", "run_workspace_process"] {
+        let start = app.clone().oneshot(tool_request(name, json!({"session":"test",
+            "job_id":"build","executable":"cmd","cwd":"build","wait_ms":100}))).await.unwrap();
+        assert_eq!(start.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
     let control = tokio::time::timeout(
         Duration::from_millis(500),
         app.oneshot(tool_request(

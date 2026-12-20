@@ -43,7 +43,7 @@
 
 `env:[{"name":"HTTP_PROXY","value":""}]` 设置空字符串；`unset_env:["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY"]` 删除继承变量。不能在两处重复指定同一名称。Windows 保留授权身份的 PATH，并在末尾补齐实际系统目录、`WindowsPowerShell\v1.0` 和 `Wbem`；显式 `env`/`unset_env` 最后应用。
 
-日志读取与 `wait_for_process` 的每页输出还会识别 ANSI/PowerShell CLIXML，添加 `presentation`，原有 `text`、`data_base64` 和字节游标保持原样。`presentation.text` 清理完整的 ANSI CSI/OSC 序列；CLIXML 按记录的 `S` 属性区分 error/warning/progress 等流，过滤显示中的进度记录并保留错误及 XML 前后的普通 stderr。`records` 保留最多 16 条摘要，`progress_records_filtered` 返回过滤数量。可读文本最多 4096 字节、每条记录摘要最多 256 字节，超出时 `presentation.truncated:true`；完整内容仍在原始日志。未知序列化对象保留 XML，不实例化远端对象。
+日志读取与 `wait_for_process` 的每页输出还会识别 ANSI/PowerShell CLIXML，添加 `presentation`，字节游标仍按原始日志计算。`compact:true` 只在 CLIXML 解析完整、没有截断和过滤进度记录时，省略重复的 XML 原文与记录列表。需要原文可按相同偏移重新读取并关闭 `compact`。`presentation.text` 清理完整的 ANSI CSI/OSC 序列；CLIXML 按记录的 `S` 属性区分 error/warning/progress 等流，过滤显示中的进度记录并保留错误及 XML 前后的普通 stderr。`records` 保留最多 16 条摘要，`progress_records_filtered` 返回过滤数量。可读文本最多 4096 字节、每条记录摘要最多 256 字节，超出时 `presentation.truncated:true`；完整内容仍在原始日志。未知序列化对象保留 XML，不实例化远端对象。
 
 CLIXML 解析要求该页包含完整文档；跨页、不合法 XML、DTD 或过多节点返回 `presentation.text:null` 和 `presentation.error`，调用方应保留原文、扩大读取窗口或拼接相邻原始字节后处理。编码有歧义时仍须显式选择生产工具的编码，不根据 XML 外观猜测中文代码页。参考 [PowerShell 输出流定义](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_output_streams)；进度流不等于错误流，命令成败仍以进程状态和退出码判断。
 
@@ -82,7 +82,7 @@ Windows shell 示例（可执行文件路径需按目标实际安装核对）：
 {"session":"<终端 UUID>","job_id":"build-vs-001","executable":"C:\\Windows\\System32\\cmd.exe","shell":"cmd","args":["call \"C:\\Program Files\\Microsoft Visual Studio\\2022\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat\" && cl /?"],"cwd":"C:\\builds","timeout_ms":7200000}
 ```
 
-`cmd.exe /c` 不遵循普通 C argv 引号规则，此入口使用 [`CommandExt::raw_arg`](https://doc.rust-lang.org/std/os/windows/process/trait.CommandExt.html) 传递明确的脚本文本。PowerShell 入口使用 UTF-16LE `-EncodedCommand`；保留 PowerShell 自身的退出码规则，脚本应显式传播外部程序的 `$LASTEXITCODE`。直接 argv 路径保持原行为。
+`cmd.exe /c` 不遵循普通 C argv 引号规则，此入口使用 [`CommandExt::raw_arg`](https://doc.rust-lang.org/std/os/windows/process/trait.CommandExt.html) 传递明确的脚本文本。PowerShell 入口使用 UTF-16LE `-EncodedCommand`，默认 `$ErrorActionPreference='Stop'`，未处理的 PowerShell 错误会终止脚本。默认透传最后一个外部程序的 `$LASTEXITCODE`，脚本明确处理非零状态后可用 `exit 0` 覆盖。直接 argv 路径保持原行为。
 
 仅为载入 MSVC 环境时，可使用 `environment_script`，主程序继续直接传 argv：
 
@@ -269,7 +269,9 @@ publish_artifact({
 
 - `wait_for_process.timeout_ms` 最大 60000；远程请求等待预算同步放宽到指定等待加 3 秒（至少 15 秒），HTTP 总上限 65 秒、stdio 默认 70 秒。它仍会因新输出/阶段变化提前返回。进程等待与事件等待共享 4 个 HTTP 等待槽，控制调用保留独立容量。
 - `wait_for_process.tail_lines`：每流只返回末尾 1–1000 行，受 `max_bytes` 限制；`*_offset` 仍决定何时被新输出唤醒，回包按 `next_offset` 续读。指定 tail 表示主动省略旧日志。
-- `read_process_output`、`wait_for_process`、`read_remote_file` 的 `include_base64:false`：明文可解码时省略 base64，默认仍返回。解码失败、编码歧义、字符被切开或显式 `encoding:base64` 时始终保留原始字节。
+- `run_process` 和 `run_workspace_process` 可传 `wait_ms`（0–15000，默认 0）。等待时间从启动后计，与命令超时独立。期间完成则在原有作业状态上附加 `output`（每流前 16 KiB，按 `next_offset` 续读）。日志读取失败时保留完成状态和 `output_error`。到期仍返回原作业，不取消或重启。更改等待时间不影响作业身份。
+- `get_capabilities(session, summary_only:true)` 在控制端与对端分别返回 `operation_names`，保留系统、协议和可执行文件标识。参数校验仍使用完整协商结果。
+- `read_process_output` 和 `wait_for_process` 在明文可解码时默认省略 base64，需要原始字节可传 `include_base64:true`。`read_remote_file` 默认仍保留原始字节。解码失败、编码歧义、字符被切开或显式 `encoding:base64` 时始终保留原始字节。
 - `run_process` / `run_workspace_process` 的 `retain_logs:false`：stdout/stderr/setup 只读取、丢弃，不把内容写入日志；原有字节上限及超限策略仍生效。请求参数、环境覆盖和任务状态仍保留，完成后用 `remove_process` / `remove_processes` 删除。不会自动删除旧任务。
 - PowerShell 已有 `-NoProfile`，现在默认设置 `$ProgressPreference='SilentlyContinue'`，然后单独解析调用方脚本，保持开头 `using` / `param` 声明可用。脚本可以主动覆盖偏好。参考 [Microsoft PowerShell 偏好变量](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_preference_variables?view=powershell-5.1#progresspreference)。GBK 自动回退原已存在；不将所有失败都强行解释为 GBK。
 - 心跳写盘失败、退出状态观察失败和超时更新读取失败不再立即清理任务。心跳失败记录在 `monitor_warning`（operation/target/stage/OS 或 HRESULT）和计数中，下次可写盘时保存。持久写盘失败仍可能导致观察到 `unknown`；这不意味着任务已终止。日志收集失败、显式取消、执行超时和显式超限终止仍清理进程树。

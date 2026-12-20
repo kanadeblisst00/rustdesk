@@ -1,5 +1,4 @@
 use super::{platform, store};
-use hbb_common::base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::VecDeque, fs::{self, File}, io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
@@ -154,16 +153,12 @@ pub(super) fn read(dir: &Path, state: &Value, args: &Value) -> Result<Value, Str
     let next = offset + data.len() as u64;
     let mut result = super::output::decode(&data, args["encoding"].as_str().unwrap_or("auto"));
     super::output::provenance(&mut result,args,&state["producer_encoding_hint"]);
-    super::presentation::annotate(&mut result);
+    super::presentation::log_page(&mut result, args, &data);
     for (key,value) in json!({"job_id":args["job_id"],"stream":stream,"offset":offset,"next_offset":next,
         "total_bytes":total,"total_bytes_scope":"original_stream","retained_ranges":[[0,prefix],[tail_offset,total]],"gap":gap,
         "logs_truncated":tail_offset > prefix,"truncated_start":truncated_start,
-        "complete":store::terminal(state),"eof":store::terminal(state) && next == total,
-        "data_base64":STANDARD.encode(&data)}).as_object().ok_or("Invalid log metadata")? {
+        "complete":store::terminal(state),"eof":store::terminal(state) && next == total}).as_object().ok_or("Invalid log metadata")? {
         result[key] = value.clone();
-    }
-    if args["include_base64"] == false && result["text"].is_string() {
-        result.as_object_mut().ok_or("Invalid log output")?.remove("data_base64");
     }
     Ok(result)
 }

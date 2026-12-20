@@ -170,6 +170,26 @@ fn clixml(mut text: &str) -> Result<Value, String> {
     )
 }
 
+pub(super) fn log_page(result: &mut Value, args: &Value, data: &[u8]) {
+    use hbb_common::base64::{engine::general_purpose::STANDARD, Engine as _};
+    if args["include_base64"] == true || !result["text"].is_string() {
+        result["data_base64"] = json!(STANDARD.encode(data));
+    }
+    annotate(result);
+    let view = &result["presentation"];
+    if args["compact"] == true && view["format"] == "powershell_clixml"
+        && view["text"].is_string() && view["truncated"] == false
+        && view["progress_records_filtered"] == 0
+    {
+        if let Some(fields) = result.as_object_mut() {
+            fields.remove("text");
+            if let Some(view) = fields.get_mut("presentation").and_then(Value::as_object_mut) {
+                view.remove("records");
+            }
+        }
+    }
+}
+
 pub(super) fn annotate(result: &mut Value) {
     let Some(text) = result["text"].as_str() else {
         return;

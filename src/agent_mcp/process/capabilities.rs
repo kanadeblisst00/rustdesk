@@ -2,6 +2,15 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 
+pub(super) fn summarize(report: &mut Value) {
+    if let Some(fields) = report.as_object_mut() {
+        if let Some(Value::Array(tools)) = fields.remove("operations") {
+            let names: Vec<_> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
+            fields.insert("operation_names".into(), json!(names));
+        }
+    }
+}
+
 fn executable_hash() -> Result<String, String> {
     let mut file = std::fs::File::open(std::env::current_exe().map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;

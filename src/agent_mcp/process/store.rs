@@ -1,4 +1,3 @@
-use hbb_common::base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use std::{
     fs::{self, File, OpenOptions},
@@ -246,9 +245,10 @@ impl Store {
         let id = arguments["job_id"].as_str().ok_or("Missing job_id")?;
         let dir = self.directory(id)?;
         let mut spec = arguments.clone();
-        spec.as_object_mut()
-            .ok_or("Invalid arguments")?
-            .remove("session");
+        let fields = spec.as_object_mut().ok_or("Invalid arguments")?;
+        fields.remove("session");
+        // Observation time is not part of the durable command identity.
+        fields.remove("wait_ms");
         if dir.exists() {
             if read_json(&dir.join("request.json"))? != spec {
                 return Err(
@@ -432,17 +432,14 @@ impl Store {
                 let mut result =
                     super::output::decode(&data, args["encoding"].as_str().unwrap_or("auto"));
                 super::output::provenance(&mut result,args,&state["producer_encoding_hint"]);
-                super::presentation::annotate(&mut result);
+                super::presentation::log_page(&mut result, args, &data);
                 result["truncated_start"] = json!(truncated_start);
                 result["logs_truncated"] = state["logs_truncated"].clone();
                 result["retained_ranges"] = json!([[0,state[format!("{stream}_bytes")]]]);
                 result["total_bytes"] = state[format!("{stream}_bytes")].clone();
                 result["total_bytes_scope"] = json!("retained_log_file; bytes discarded by truncate or retain_logs:false are not counted");
                 let fields = result.as_object_mut().ok_or("Invalid output metadata")?;
-                fields.extend(json!({"job_id":id,"stream":stream,"offset":offset,"next_offset":next,"data_base64":STANDARD.encode(&data),"complete":terminal(&state),"eof":terminal(&state) && next >= state[format!("{stream}_bytes")].as_u64().unwrap_or(0)}).as_object().ok_or("Invalid log metadata")?.clone());
-                if args["include_base64"] == false && fields.get("text").is_some_and(Value::is_string) {
-                    fields.remove("data_base64");
-                }
+                fields.extend(json!({"job_id":id,"stream":stream,"offset":offset,"next_offset":next,"complete":terminal(&state),"eof":terminal(&state) && next >= state[format!("{stream}_bytes")].as_u64().unwrap_or(0)}).as_object().ok_or("Invalid log metadata")?.clone());
                 Ok(result)
             }
             _ => Err("Unknown process operation".into()),

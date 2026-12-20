@@ -298,7 +298,7 @@ fn compact_wait_tail_keeps_cursors_and_undecodable_bytes() {
     let dir = store.directory("compact").unwrap();
     std::fs::write(dir.join("stdout.log"), b"old\nlast\n").unwrap();
     std::fs::write(dir.join("stderr.log"), [0xff]).unwrap();
-    let result = store.call("wait_for_process", &json!({"job_id":"compact","timeout_ms":0,"tail_lines":1,"encoding":"utf-8","include_base64":false})).unwrap();
+    let result = store.call("wait_for_process", &json!({"job_id":"compact","timeout_ms":0,"tail_lines":1,"encoding":"utf-8"})).unwrap();
     assert_eq!(result["output"]["stdout"]["text"], "last\n");
     assert_eq!(result["output"]["stdout"]["offset"], 4);
     assert_eq!(result["output"]["stdout"]["next_offset"], 9);
@@ -419,7 +419,12 @@ fn log_presentation_keeps_byte_cursors_and_fits_wait_wire_budget() {
     let dir = store.directory("xml").unwrap();
     let bytes = b"#< CLIXML\n<Objs xmlns=\"http://schemas.microsoft.com/powershell/2004/04\"><S S=\"Error\">bad_x000D__x000A_</S></Objs>";
     std::fs::write(dir.join("stderr.log"), bytes).unwrap();
-    let result = store.call("read_process_output", &json!({"job_id":"xml","stream":"stderr"})).unwrap();
+    let compact = store.call("read_process_output", &json!({"job_id":"xml","stream":"stderr","compact":true})).unwrap();
+    assert_eq!(compact["presentation"]["text"], "bad\r\n");
+    assert!(compact["presentation"].get("records").is_none());
+    assert!(compact.get("text").is_none() && compact.get("data_base64").is_none());
+    assert_eq!(compact["next_offset"], bytes.len());
+    let result = store.call("read_process_output", &json!({"job_id":"xml","stream":"stderr","include_base64":true})).unwrap();
     assert_eq!(STANDARD.decode(result["data_base64"].as_str().unwrap()).unwrap(), bytes);
     assert_eq!(result["next_offset"], bytes.len());
     assert_eq!(result["presentation"]["text"], "bad\r\n");
@@ -1206,4 +1211,48 @@ fn spawn_failure_keeps_os_code_without_inventing_an_exit_code() {
     assert_eq!(result["failure"]["os_error"], hbb_common::libc::ENOENT);
     assert!(result["exit_code"].is_null());
     assert_eq!(result["termination_requested"], false);
+}
+
+#[test]
+fn wait_on_start_preserves_job_identity_and_never_cancels_or_relaunches() {
+    let temp = Temp::new();
+    let store = temp.store();
+    let mut request = spec("short");
+    request["wait_ms"] = json!(15001);
+    assert!(model::validate("run_process", &request).is_err());
+    request["wait_ms"] = json!(1);
+    model::validate("run_process", &request).unwrap();
+    let job = store.create(&request, |_| Ok(())).unwrap();
+    let pending = wait::after_start(&store, job, 1).unwrap();
+    assert_eq!(pending["state"], "starting");
+    assert_eq!(pending["job_id"], "short");
+    assert!(pending["success"].is_null());
+    let dir = store.directory("short").unwrap();
+    assert!(!dir.join("cancel.json").exists());
+    let mut job = store.status("short").unwrap();
+    job["state"] = json!("exited");
+    job["exit_code"] = json!(42);
+    job["success"] = json!(false);
+    std::fs::write(dir.join("stdout.log"), b"short result").unwrap();
+    store::write_json(&dir.join("state.json"), &job).unwrap();
+    request["wait_ms"] = json!(15000);
+    let job = store.create(&request, |_| panic!("job relaunched")).unwrap();
+    assert_eq!(wait::after_start(&store, job.clone(), 0).unwrap(), job);
+    let completed = wait::after_start(&store, job, 15000).unwrap();
+    assert_eq!(completed["exit_code"], 42);
+    assert_eq!(completed["success"], false);
+    assert_eq!(completed["output"]["stdout"]["text"], "short result");
+    assert!(completed["output"]["stdout"].get("data_base64").is_none());
+}
+
+#[test]
+fn capability_summary_keeps_peer_identity_and_omits_parameter_schemas() {
+    let mut report = capabilities::observe();
+    let full = report.clone();
+    capabilities::summarize(&mut report);
+    assert_eq!(report["executable_sha256"], full["executable_sha256"]);
+    assert!(report.get("operations").is_none());
+    assert_eq!(report["operation_names"].as_array().unwrap().len(), full["operations"].as_array().unwrap().len());
+    assert!(report.to_string().len() < full.to_string().len() / 4);
+    assert!(report["operation_names"].as_array().unwrap().contains(&json!("run_process")));
 }

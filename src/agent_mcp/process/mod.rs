@@ -207,9 +207,15 @@ pub(super) fn negotiate_with_timeout(id: SessionID, s: &crate::flutter::FlutterS
         return Err("Connection changed during capability negotiation; query again".into());
     }
     *state.process.capabilities.lock().unwrap() = Some((generation, peer.clone()));
+    let mut controller = capabilities::observe();
+    let mut peer = peer;
+    if args.get("summary_only") == Some(&Value::Bool(true)) {
+        capabilities::summarize(&mut controller);
+        capabilities::summarize(&mut peer);
+    }
     Ok(success(json!({"session":id.to_string(),"negotiated":true,
         "device_id":s.lc.read().unwrap().get_id(),"connection_generation":generation,"observed_at_ms":store::now(),
-        "controller":capabilities::observe(),"peer":peer})))
+        "controller":controller,"peer":peer})))
 }
 
 fn request(id: SessionID, s: &crate::flutter::FlutterSession, state: &SessionState,
@@ -357,16 +363,19 @@ pub(crate) fn dispatch(
             if operation == "probe_environment" {
                 return environment::probe(&identity,&store,&request["arguments"]);
             }
-            if rustdesk_agent_mcp::workspace::is_tool(operation) {
-                return workspace::call(&store, operation, &request["arguments"], |dir| {
-                    identity.launch(dir)
-                });
-            }
-            if operation == "run_process" {
-                store.create(&request["arguments"], |dir| identity.launch(dir))
+            let args = &request["arguments"];
+            let result = if rustdesk_agent_mcp::workspace::is_tool(operation) {
+                workspace::call(&store, operation, args, |dir| identity.launch(dir))
+            } else if operation == "run_process" {
+                store.create(args, |dir| identity.launch(dir))
             } else {
-                store.call(operation, &request["arguments"])
+                return store.call(operation, args);
+            };
+            drop(_lock);
+            if matches!(operation, "run_process" | "run_workspace_process") {
+                return wait::after_start(&store, result?, args["wait_ms"].as_u64().unwrap_or(0));
             }
+            result
         })();
         reply(&request["id"], result, &tx);
     });
