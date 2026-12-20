@@ -269,9 +269,6 @@ publish_artifact({
 
 - `wait_for_process.timeout_ms` 最大 60000；远程请求等待预算同步放宽到指定等待加 3 秒（至少 15 秒），HTTP 总上限 65 秒、stdio 默认 70 秒。它仍会因新输出/阶段变化提前返回。进程等待与事件等待共享 4 个 HTTP 等待槽，控制调用保留独立容量。
 - `wait_for_process.tail_lines`：每流只返回末尾 1–1000 行，受 `max_bytes` 限制；`*_offset` 仍决定何时被新输出唤醒，回包按 `next_offset` 续读。指定 tail 表示主动省略旧日志。
-- `run_process` 和 `run_workspace_process` 可传 `wait_ms`（0–15000，默认 0）。等待时间从启动后计，与命令超时独立。期间完成则在原有作业状态上附加 `output`（每流前 16 KiB，按 `next_offset` 续读）。日志读取失败时保留完成状态和 `output_error`。到期仍返回原作业，不取消或重启。更改等待时间不影响作业身份。
-- `get_capabilities(session, summary_only:true)` 在控制端与对端分别返回 `operation_names`，保留系统、协议和可执行文件标识。参数校验仍使用完整协商结果。
-- `read_process_output` 和 `wait_for_process` 在明文可解码时默认省略 base64，需要原始字节可传 `include_base64:true`。`read_remote_file` 默认仍保留原始字节。解码失败、编码歧义、字符被切开或显式 `encoding:base64` 时始终保留原始字节。
 - `run_process` / `run_workspace_process` 的 `retain_logs:false`：stdout/stderr/setup 只读取、丢弃，不把内容写入日志；原有字节上限及超限策略仍生效。请求参数、环境覆盖和任务状态仍保留，完成后用 `remove_process` / `remove_processes` 删除。不会自动删除旧任务。
 - PowerShell 已有 `-NoProfile`，现在默认设置 `$ProgressPreference='SilentlyContinue'`，然后单独解析调用方脚本，保持开头 `using` / `param` 声明可用。脚本可以主动覆盖偏好。参考 [Microsoft PowerShell 偏好变量](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_preference_variables?view=powershell-5.1#progresspreference)。GBK 自动回退原已存在；不将所有失败都强行解释为 GBK。
 - 心跳写盘失败、退出状态观察失败和超时更新读取失败不再立即清理任务。心跳失败记录在 `monitor_warning`（operation/target/stage/OS 或 HRESULT）和计数中，下次可写盘时保存。持久写盘失败仍可能导致观察到 `unknown`；这不意味着任务已终止。日志收集失败、显式取消、执行超时和显式超限终止仍清理进程树。
@@ -459,3 +456,10 @@ tools/mcp/check_peer_builds.py 接受两份新鲜的 get_capabilities(session) �
 已按最终 diff 检查旧路径改动的必要性：普通远控输入、Flutter UI、共享协议/trait、默认日志收集、旧文件传输和源码同步没有重写；feature off 不进入新增运行逻辑。源码审查修正了首尾日志未截断窗口漏读、旧协议断言未包含新策略、缺少父目录时状态查询失败、默认 D: 根存在但不可用的选择及完成下载记录缺乏回收入口。
 
 本次只运行 Rustfmt 语法解析（emit stdout、skip_children，无格式重写）、Python ast.parse 和 git diff --check。它们不能验证 Rust 类型、链接、Windows API 运行或网络协议集成。新增测试和发布核验脚本均未执行。没有再次调用 Cursor、修改桥接或预设、运行 Cargo、连接远端或部署程序；按照用户指令将这些未编译的源码改动提交到当前 master，本地提交后不 push。
+
+## 2026-12-20 短命令与响应精简
+
+- `run_process` 和 `run_workspace_process` 可传 `wait_ms`（0–15000，默认 0）。等待时间从启动后计，与命令超时独立。期间完成则在原有作业状态上附加 `output`（每流前 16 KiB，按 `next_offset` 续读）。日志读取失败时保留完成状态和 `output_error`。到期仍返回原作业，不取消或重启。更改等待时间不影响作业身份。
+- `get_capabilities(session, summary_only:true)` 在控制端与对端分别返回 `operation_names`，保留系统、协议和可执行文件标识。参数校验仍使用完整协商结果。
+- `read_process_output` 和 `wait_for_process` 在明文可解码时默认省略 base64，需要原始字节可传 `include_base64:true`。`read_remote_file` 默认仍保留原始字节。解码失败、编码歧义、字符被切开或显式 `encoding:base64` 时始终保留原始字节。
+- 启动后限时等待使用 HTTP 等待槽。直接返回的输出页采用紧凑模式，完整日志仍可按偏移读取。更多回归与兼容性说明见[对比评测复核](agent-mcp-evaluation-2026-12-20.md)。
