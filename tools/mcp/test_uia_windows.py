@@ -121,6 +121,69 @@ class WindowsUiaTests(unittest.TestCase):
         self.assertFalse(any(e["automation_id"] == "uia_edit" for e in result["elements"]))
 
 
+@unittest.skipUnless(sys.platform == "win32", "Windows UIA client-side providers")
+class HiddenWindowsUiaTests(unittest.TestCase):
+    def test_hidden_winforms_types_patterns_and_password_guard(self):
+        powershell = str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
+        command = [powershell, "-NoLogo", "-NoProfile", "-NonInteractive"]
+        fixture = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+$form = New-Object System.Windows.Forms.Form
+$edit = New-Object System.Windows.Forms.TextBox
+$edit.UseSystemPasswordChar = $true
+$edit.Text = 'fixture-redaction-marker'
+$button = New-Object System.Windows.Forms.Button
+$form.Controls.AddRange(@($edit, $button))
+[Console]::WriteLine("$($edit.Handle) $($button.Handle)")
+[Console]::Out.Flush()
+$timer = New-Object System.Windows.Forms.Timer
+$timer.Interval = 45000
+$timer.Add_Tick({[System.Windows.Forms.Application]::ExitThread()})
+$timer.Start()
+[System.Windows.Forms.Application]::Run()
+"""
+        process = subprocess.Popen(command + ["-Sta", "-Command", fixture],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   creationflags=subprocess.CREATE_NO_WINDOW)
+        try:
+            handles = queue.Queue()
+            threading.Thread(target=lambda: handles.put(process.stdout.readline()), daemon=True).start()
+            edit, button = map(int, handles.get(timeout=15).split())
+            script = (Path(__file__).resolve().parents[2] / "src/platform/agent_uia.ps1").read_text()
+            # Use our hidden HWND as the root. No user window is read, shown or activated.
+            script = script.replace("$window = [RustDeskUiaDesktop]::GetForegroundWindow()",
+                                    "$window = [IntPtr]([long]$request.fixture)")
+            script = script.replace("if (-not $bounds.IsEmpty -and -not $current.IsOffscreen)", "if ($true)")
+
+            def request(handle, operation="tree", **kwargs):
+                data = json.dumps(dict(operation=operation, fixture=handle, **kwargs)).encode()
+                result = subprocess.run(command + ["-Mta", "-Command", script], input=data,
+                                        capture_output=True, timeout=15, check=True,
+                                        creationflags=subprocess.CREATE_NO_WINDOW)
+                self.assertNotIn(b"fixture-redaction-marker", result.stdout)
+                return json.loads(result.stdout.decode("utf-8-sig"))
+
+            tree = request(edit)
+            if "secure desktop" in tree.get("error", "") or "session 0" in tree.get("error", ""):
+                self.skipTest(tree["error"])
+            self.assertNotIn("error", tree)
+            node = tree["elements"][0]
+            self.assertEqual(node["control_type"], "Edit")
+            self.assertTrue(node["password"])
+            self.assertEqual(node["name"], "")
+            self.assertIsNone(node["value"])
+            denied = request(edit, "set_value", element=node, value="rejected")
+            self.assertIn("password control", denied["error"])
+            node = request(button)["elements"][0]
+            self.assertEqual(node["control_type"], "Button")
+            self.assertIn("Invoke", node["patterns"])
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            process.communicate(timeout=5)
+
+
 @unittest.skipUnless(os.environ.get("RUSTDESK_TEST_PWSH"), "set RUSTDESK_TEST_PWSH to validate the PowerShell helper")
 class HelperSyntaxTests(unittest.TestCase):
     def test_script_parses_and_embedded_csharp_compiles(self):
