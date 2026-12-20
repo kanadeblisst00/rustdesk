@@ -81,7 +81,6 @@ jobs:
           mkdir rustdesk-mcp-toolkit
           cp tools/mcp/stdio.py rustdesk-mcp-toolkit/
           cp tools/mcp/build_matrix.py tools/mcp/build-matrix.example.json rustdesk-mcp-toolkit/
-          cp tools/mcp/server-config.json rustdesk-mcp-toolkit/SERVER-CONFIG.json
           cp docs/agent-mcp.md rustdesk-mcp-toolkit/README.md
           cp docs/agent-mcp-build-jobs.md rustdesk-mcp-toolkit/
           cp docs/agent-mcp-local.md rustdesk-mcp-toolkit/
@@ -143,11 +142,6 @@ jobs:
           vcpkgDirectory: ${{ runner.temp }}/mcp-vcpkg
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
           doNotCache: false
-      - name: Embed and verify private server defaults
-        run: |
-          git -C libs/hbb_common apply --check "$GITHUB_WORKSPACE/.github/patches/agent-mcp-server.diff"
-          git -C libs/hbb_common apply "$GITHUB_WORKSPACE/.github/patches/agent-mcp-server.diff"
-          python tools/mcp/verify_server_config.py --source libs/hbb_common/src/config.rs
       - name: Install Android ARM64 native dependencies
         env:
           ANDROID_NDK_HOME: ${{ steps.setup_ndk.outputs.ndk-path }}
@@ -295,11 +289,6 @@ jobs:
         uses: pierotofy/set-swap-space@49819abfb41bd9b44fb781159c033dba90353a7c # v1.0
         with:
           swap-size-gb: 12
-      - name: Embed and verify private server defaults
-        run: |
-          git -C libs/hbb_common apply --check "$GITHUB_WORKSPACE/.github/patches/agent-mcp-server.diff"
-          git -C libs/hbb_common apply "$GITHUB_WORKSPACE/.github/patches/agent-mcp-server.diff"
-          python tools/mcp/verify_server_config.py --source libs/hbb_common/src/config.rs
       - name: Install Linux prerequisites
         if: runner.os == 'Linux'
         run: |
@@ -577,8 +566,6 @@ jobs:
           if [ "$ISOLATED_MACOS" = "true" ]; then
             app=flutter/build/macos/Build/Products/Release/RustDeskMCPTest.app
             binary=RustDesk
-            "$app/Contents/MacOS/RustDesk" --mcp-isolation-info > "$RUNNER_TEMP/mcp-native-info.json"
-            python tools/mcp/verify_server_config.py --native-info "$RUNNER_TEMP/mcp-native-info.json"
           fi
           test -s "$app/Contents/MacOS/$binary"
           test -s "$app/Contents/MacOS/service"
