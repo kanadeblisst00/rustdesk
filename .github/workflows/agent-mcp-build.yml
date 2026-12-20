@@ -304,9 +304,21 @@ jobs:
       - name: Install macOS prerequisites
         if: runner.os == 'macOS'
         run: |
-          brew install llvm
+          if [ "${{ matrix.platform }}" = "macos-x64" ]; then
+            xcode_libclang="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+            if [ -f "$xcode_libclang/libclang.dylib" ]; then
+              echo "LIBCLANG_PATH=$xcode_libclang" >> "$GITHUB_ENV"
+            elif [ -f "/Library/Developer/CommandLineTools/usr/lib/libclang.dylib" ]; then
+              echo "LIBCLANG_PATH=/Library/Developer/CommandLineTools/usr/lib" >> "$GITHUB_ENV"
+            else
+              echo "::error::Missing Xcode libclang.dylib on macos-x64" >&2
+              exit 1
+            fi
+          else
+            brew install llvm
+            echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
+          fi
           if ! command -v pkg-config; then brew install pkg-config; fi
-          echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
           if curl --fail --location --retry 3 --connect-timeout 15 --max-time 120 https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip -o "$RUNNER_TEMP/nasm.zip"; then
             unzip -q "$RUNNER_TEMP/nasm.zip" -d "$RUNNER_TEMP/mcp-nasm"
           else
@@ -337,7 +349,7 @@ jobs:
           prefix-key: mcp-${{ matrix.platform }}
       - name: Install Windows Flutter
         if: runner.os == 'Windows'
-        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225 # v2.12.0
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
