@@ -244,6 +244,24 @@ class ProcessWorkerTest(unittest.TestCase):
         self.assertIn(b'SilentlyContinue', result["stdout"])
         self.assertNotIn(b'<PR ', result["stderr"])
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows PowerShell exit status")
+    def test_powershell_propagates_errors_and_native_status(self):
+        for script, code in [
+            ("Get-RustDeskMissingCommand; Write-Output 'unreachable'", 1),
+            ("Write-Error 'failed'; Write-Output 'unreachable'", 1),
+            ("throw 'failed'", 1),
+            ("cmd /d /c exit 42", 42),
+            ("cmd /d /c exit 42; exit 0", 0),
+            ("try { throw 'handled' } catch { Write-Output 'ok' }", 0),
+            ("[Console]::Error.WriteLine('warning')", 0),
+        ]:
+            with self.subTest(script=script):
+                result = self.run_worker("", timeout=20000, request_overrides={
+                    "executable": "powershell.exe", "shell": "powershell", "args": [script]})
+                self.assertEqual(result["state"]["exit_code"], code, result)
+                self.assertEqual(result["state"]["success"], code == 0, result)
+                self.assertNotIn(b"unreachable", result["stdout"])
+
     def test_cancel_running_command(self):
         result = self.run_worker(
             "import time,pathlib; pathlib.Path('started').write_text('ready'); time.sleep(60)",

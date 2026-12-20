@@ -102,7 +102,13 @@ pub(in super::super) fn shell_arguments(
     } else {
         use hbb_common::base64::{engine::general_purpose::STANDARD, Engine as _};
         // Parse the caller's script separately so leading param/using declarations stay valid.
-        let script = format!("$ProgressPreference='SilentlyContinue'; & ([scriptblock]::Create('{}'))", script.replace('\'', "''"));
+        // Script-block invocation can mask non-terminating failures and native exit codes.
+        let script = format!(
+            "$ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop'; \
+             & ([scriptblock]::Create('{}')); \
+             if ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}",
+            script.replace('\'', "''")
+        );
         let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
         command
             .args([
