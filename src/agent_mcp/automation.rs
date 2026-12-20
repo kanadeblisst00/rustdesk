@@ -121,7 +121,7 @@ fn request(
         .as_ref()
         .map_or(true, |p| p.platform != "Windows")
     {
-        return Err("Remote UIA is available only on Windows".into());
+        return Err(UNSUPPORTED.into());
     }
     let mutation = !matches!(
         operation,
@@ -161,11 +161,14 @@ fn request(
         }
         if Instant::now() >= deadline {
             return Err(if mutation { "UIA action timed out; outcome unknown. Inspect get_ui_state before deciding whether to retry" }
-                else { "Remote UIA unavailable or timed out; the peer may need an mcp build" }.into());
+                else { UNAVAILABLE }.into());
         }
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+const UNSUPPORTED: &str = "Remote UIA is available only on Windows";
+const UNAVAILABLE: &str = "Remote UIA unavailable or timed out; the peer may need an mcp build";
 
 fn tree(
     id: SessionID,
@@ -248,8 +251,11 @@ fn tree(
             tree
         }
         Err(error) => {
-            *state.automation.unavailable.lock().unwrap() =
-                Some((Instant::now(), error.clone(), scope.into()));
+            // Transient provider and window errors do not imply missing peer support.
+            if matches!(error.as_str(), UNSUPPORTED | UNAVAILABLE) {
+                *state.automation.unavailable.lock().unwrap() =
+                    Some((Instant::now(), error.clone(), scope.into()));
+            }
             json!({"available":false,"error":error})
         }
     }
@@ -321,12 +327,78 @@ fn pattern(element: &Value, requested: &str) -> Result<&'static str, String> {
     }
 }
 
+fn present_tree(mut tree: Value, args: &Map<String, Value>) -> Value {
+    let Some(elements) = tree.get_mut("elements").and_then(Value::as_array_mut) else {
+        return tree;
+    };
+    if flag(args, "interactive_only") {
+        elements.retain(|e| {
+            !matches!(
+                e["control_type"].as_str(),
+                Some("Pane" | "Group" | "Separator")
+            ) || e["name"].as_str().is_some_and(|s| !s.is_empty())
+                || e["focused"] == true
+                || e["password"] == true
+                || e["patterns"]
+                    .as_array()
+                    .is_some_and(|patterns| !patterns.is_empty())
+        });
+    }
+    if args.get("format").and_then(Value::as_str) == Some("compact_text") {
+        let mut text = String::new();
+        for e in elements {
+            let b = &e["bounds"];
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            let row = json!([
+                e["element_id"],
+                e["depth"],
+                e["control_type"],
+                e["name"],
+                e["automation_id"],
+                [b["x"], b["y"], b["width"], b["height"]],
+                e["patterns"],
+                e["enabled"],
+                e["focused"],
+                e["password"],
+                e["value"],
+                e["toggle_state"]
+            ]);
+            text.push_str(&row.to_string());
+        }
+        if let Some(object) = tree.as_object_mut() {
+            object.remove("elements");
+        }
+        tree["columns"] = json!([
+            "element_id",
+            "depth",
+            "control_type",
+            "name",
+            "automation_id",
+            "bounds_xywh",
+            "patterns",
+            "enabled",
+            "focused",
+            "password",
+            "value",
+            "toggle_state"
+        ]);
+        tree["text"] = Value::String(text);
+    }
+    tree
+}
+
+fn evidence(args: &Map<String, Value>, key: &str) -> bool {
+    args.get(key).and_then(Value::as_str) != Some("none")
+}
+
 fn verify(
     id: SessionID,
     s: &FlutterSession,
     state: &SessionState,
     display: usize,
-    timeout: i64,
+    args: &Map<String, Value>,
     baseline: (u64, Option<&Value>),
     action: Result<Value, String>,
 ) -> Value {
@@ -335,6 +407,11 @@ fn verify(
         Ok(result) => (result, None),
         Err(error) => (Value::Null, Some(error)),
     };
+    let screenshot = evidence(args, "return_screenshot");
+    let include_uia = evidence(args, "return_uia");
+    if screenshot || include_uia {
+        std::thread::sleep(Duration::from_millis(number(args, "settle_ms", 0) as u64));
+    }
     if let Err(reason) = check(id, s, &state.automation, generation) {
         let mut result = success(json!({"action":action,"action_error":error,
             "verification":{"error":reason,"uia_changed":null,"new_frame":false,"task_success":null},
@@ -343,25 +420,39 @@ fn verify(
         return result;
     }
     // Snapshot and UIA are independent observations; neither is proof of task completion.
-    let shot = fresh_shot(id, s, state, display, timeout.min(3000));
+    let shot = screenshot.then(|| {
+        fresh_shot(
+            id,
+            s,
+            state,
+            display,
+            number(args, "timeout_ms", 3000).min(3000),
+        )
+    });
     let scope = before
         .and_then(|v| v["scope"].as_str())
         .unwrap_or("foreground_window");
-    let uia = tree(id, s, state, display, scope);
+    let uia = if include_uia {
+        tree(id, s, state, display, scope)
+    } else {
+        state.automation.snapshot.lock().unwrap().take();
+        Value::Null
+    };
     let after = state.automation.snapshot.lock().unwrap();
     let changed = before
         .zip(after.as_ref())
         .map(|(before, after)| before != &after.raw);
     drop(after);
     let mut data = json!({"action":action,"action_error":error,"uia":uia,
-        "verification":{"uia_changed":changed,"new_frame":shot.is_ok(),"task_success":null},
+        "verification":{"uia_changed":changed,"new_frame":matches!(shot, Some(Ok(_))),"task_success":null},
         "guidance":"Inspect UIA changes and the screenshot; do not retry uncertain actions automatically"});
     let mut result = match shot {
-        Ok(shot) => {
+        None => success(data),
+        Some(Ok(shot)) => {
             data["screen"] = shot["structuredContent"].clone();
             with_image(data, &shot)
         }
-        Err(error) => {
+        Some(Err(error)) => {
             data["verification"]["screenshot_error"] = json!(error);
             success(data)
         }
@@ -421,7 +512,7 @@ pub(super) fn call(
             s,
             state,
             display,
-            timeout,
+            args,
             (generation, Some(&before)),
             action,
         ));
@@ -433,21 +524,21 @@ pub(super) fn call(
     };
     check(id, s, &state.automation, generation)?;
     if name == "get_ui_tree" {
-        return Ok(success(uia));
+        return Ok(success(present_tree(uia, args)));
     }
     let matches = uia["elements"]
         .as_array()
         .map(|elements| model::find(elements, args))
         .unwrap_or_default();
-    let shot = fresh_shot(id, s, state, display, timeout)?;
-    check(id, s, &state.automation, generation)?;
-    if name == "get_ui_state" {
-        return Ok(with_image(
-            json!({"screen":shot["structuredContent"],"uia":uia}),
-            &shot,
-        ));
-    }
     if name != "click_text" {
+        let shot = fresh_shot(id, s, state, display, timeout)?;
+        check(id, s, &state.automation, generation)?;
+        if name == "get_ui_state" {
+            return Ok(with_image(
+                json!({"screen":shot["structuredContent"],"uia":uia}),
+                &shot,
+            ));
+        }
         return Ok(with_image(
             json!({"found":!matches.is_empty(),"source":"uia","matches":matches,
             "screen":shot["structuredContent"],"uia":uia,
@@ -459,11 +550,18 @@ pub(super) fn call(
     let selected = match model::choose(&matches, args.get("match_index").and_then(Value::as_u64)) {
         Ok(selected) => selected,
         Err(error) => {
-            let mut result = with_image(
-                json!({"found":!matches.is_empty(),"matches":matches,"error":error,
-                "screen":shot["structuredContent"],"uia":uia}),
-                &shot,
-            );
+            let mut data = json!({"found":!matches.is_empty(),"matches":matches,"error":error});
+            if evidence(args, "return_uia") {
+                data["uia"] = uia;
+            }
+            let mut result = if evidence(args, "return_screenshot") {
+                let shot = fresh_shot(id, s, state, display, timeout)?;
+                check(id, s, &state.automation, generation)?;
+                data["screen"] = shot["structuredContent"].clone();
+                with_image(data, &shot)
+            } else {
+                success(data)
+            };
             result["isError"] = json!(true);
             return Ok(result);
         }
@@ -543,7 +641,7 @@ pub(super) fn call(
         s,
         state,
         display,
-        timeout,
+        args,
         (generation, before.as_ref()),
         action,
     ))
@@ -552,6 +650,34 @@ pub(super) fn call(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_tree_preserves_visible_metadata_and_escapes_labels() {
+        let tree = json!({"truncated":true,"elements":[
+            {"control_type":"Pane","name":"","patterns":[]},
+            {"control_type":"Group","name":"","focused":true},
+            {"control_type":"Button","element_id":"token","name":"Click\nMe","patterns":["Invoke"]}]});
+        assert_eq!(present_tree(tree.clone(), &Map::new()), tree);
+        let args = json!({"format":"compact_text","interactive_only":true});
+        let compact = present_tree(tree, args.as_object().unwrap());
+        assert_eq!(compact["truncated"], true);
+        assert!(compact.get("elements").is_none());
+        let rows = compact["text"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .map(|row| serde_json::from_str::<Value>(row).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][8], true);
+        assert_eq!(rows[1][0], "token");
+        assert_eq!(rows[1][3], "Click\nMe");
+        let error = json!({"available":false,"error":"busy"});
+        assert_eq!(
+            present_tree(error.clone(), args.as_object().unwrap()),
+            error
+        );
+    }
+
     #[test]
     fn snapshot_ids_are_session_display_and_generation_scoped() {
         let state = State::default();

@@ -57,7 +57,7 @@ pub(super) struct SessionState {
     pending_screenshot: Mutex<Option<desktop::PendingScreenshot>>,
     frame: Mutex<Option<desktop::Frame>>,
     requested_display: Mutex<Option<usize>>,
-    clipboard: Mutex<Option<String>>,
+    clipboard: Mutex<Option<(Instant, String)>>,
     terminals: Mutex<HashMap<i32, terminal::Terminal>>,
     jobs: Mutex<HashSet<i32>>,
     overwrites: Mutex<HashMap<(i32, i32), bool>>,
@@ -372,6 +372,12 @@ impl Backend for DesktopBackend {
             result["content"][0]["text"] = json!(result["structuredContent"].to_string());
             return Ok(result);
         }
+        if name == "mouse_drag" && flag(args, "screenshot_after") {
+            let generation = state.automation.generation();
+            let mut result = desktop::input(&s, &state, name, args)?;
+            actions::attach_evidence(id, &s, &state, args, generation, &mut result);
+            return Ok(result);
+        }
         if name.starts_with("mouse_") || name.starts_with("keyboard_") {
             return desktop::input(&s, &state, name, args);
         }
@@ -522,7 +528,7 @@ pub fn clipboard(peer_id: &str, clipboard: &hbb_common::message_proto::Clipboard
     };
     for id in s.agent_session_ids() {
         if let Some(state) = states().lock().unwrap().get(&id).cloned() {
-            *state.clipboard.lock().unwrap() = Some(text.clone());
+            *state.clipboard.lock().unwrap() = Some((Instant::now(), text.clone()));
             state
                 .events
                 .push("clipboard_changed", json!({"bytes":text.len()}));

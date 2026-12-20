@@ -117,17 +117,19 @@ pub(super) fn screenshot(
         select(s, state, disp)?;
     }
     let deadline = Instant::now() + Duration::from_millis(number(args, "timeout_ms", 3000) as u64);
-    let after = number(args, "after_frame", 0) as u64;
-    if after
-        > state
-            .frame
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|f| f.sequence)
-            .unwrap_or(0)
-    {
+    let mut after = number(args, "after_frame", 0) as u64;
+    let cursor = state
+        .frame
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map_or(0, |f| f.sequence);
+    if after > cursor {
         return Err("after_frame is ahead of this session's frame cursor".into());
+    }
+    if flag(args, "request_fresh_frame") {
+        after = cursor;
+        s.refresh_video(disp as i32);
     }
     let started = Instant::now();
     let mut requested = false;
@@ -348,15 +350,42 @@ pub(super) fn input(
             }
         }
         "keyboard_input" => {
-            let mut key = KeyEvent {
-                mode: KeyboardMode::Legacy.into(),
-                press: true,
-                ..Default::default()
+            let text = string(args, "text")?;
+            let send = |line: Option<&str>| {
+                input_allowed(s)?;
+                let mut key = KeyEvent {
+                    mode: KeyboardMode::Legacy.into(),
+                    press: true,
+                    ..Default::default()
+                };
+                match line {
+                    Some(line) => key.set_seq(line.into()),
+                    None => key.set_control_key(ControlKey::Return),
+                }
+                let mut msg = Message::new();
+                msg.set_key_event(key);
+                session::send(s, Data::Message(msg))
             };
-            key.set_seq(string(args, "text")?.into());
-            let mut msg = Message::new();
-            msg.set_key_event(key);
-            session::send(s, Data::Message(msg))?;
+            if args.get("newline_mode").and_then(Value::as_str) == Some("enter") {
+                rustdesk_agent_mcp::actions::validate_newlines(args)?;
+                let normalized = text.replace("\r\n", "\n");
+                for (index, line) in normalized.split('\n').enumerate() {
+                    if index != 0 {
+                        send(None)?;
+                    }
+                    if !line.is_empty() {
+                        send(Some(line))?;
+                    }
+                }
+            } else {
+                send(Some(text))?;
+                if text.contains('\n') && s.peer_platform() == "Windows" {
+                    state.events.push("tool_queued", json!({"tool":name}));
+                    return Ok(success(
+                        json!({"queued":true,"warning":"Some Windows editors ignore Unicode line breaks. Inspect before any retry. Only use newline_mode=enter in a confirmed multiline editor."}),
+                    ));
+                }
+            }
         }
         "keyboard_hotkey" => {
             let keys = args

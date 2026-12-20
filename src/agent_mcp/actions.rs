@@ -66,7 +66,20 @@ pub(super) fn call(
         result["structuredContent"]["failed_index"] = json!(index);
         result["structuredContent"]["error"] = json!(error);
     }
+    attach_evidence(id, s, state, args, generation, &mut result);
+    Ok(result)
+}
+
+pub(super) fn attach_evidence(
+    id: SessionID,
+    s: &FlutterSession,
+    state: &SessionState,
+    args: &Map<String, Value>,
+    generation: u64,
+    result: &mut Value,
+) {
     if flag(args, "screenshot_after") {
+        std::thread::sleep(Duration::from_millis(number(args, "settle_ms", 200) as u64));
         let shot = automation::check(id, s, &state.automation, generation).and_then(|_| {
             automation::fresh_shot(
                 id,
@@ -90,7 +103,6 @@ pub(super) fn call(
     }
     // Keep the text representation consistent with structuredContent, including partial failures.
     result["content"][0]["text"] = json!(result["structuredContent"].to_string());
-    Ok(result)
 }
 
 #[cfg(test)]
@@ -167,7 +179,13 @@ mod tests {
                         if let Some(request) = wire::decode(&message) {
                             let request = request.unwrap();
                             let result = match request["operation"].as_str().unwrap() {
-                                "windows" => json!({"windows":[window],"truncated":false}),
+                                "windows" => json!({"windows":[window,
+                                    {"class_name":"PseudoConsoleWindow","title":"hidden"},
+                                    {"title":"","bounds":{"width":22,"height":22}},
+                                    {"title":"","bounds":{"width":400,"height":4}},
+                                    {"title":"badge","bounds":{"width":22,"height":22}},
+                                    {"bounds":{"width":1,"height":1}},
+                                    {"minimized":true,"bounds":{"width":0,"height":0}}],"truncated":false}),
                                 "foreground" => {
                                     json!({"active_window":worker_active.lock().unwrap().clone()})
                                 }
@@ -179,7 +197,7 @@ mod tests {
                                 }
                                 _ => panic!("Unexpected request"),
                             };
-                            let reply = wire::encode(&json!({"protocol":rustdesk_agent_mcp::automation::WIRE_VERSION,"id":request["id"],"result":result})).unwrap();
+                            let reply = wire::encode(&json!({"protocol":rustdesk_agent_mcp::automation::WIRE_VERSION,"id":request["id"],"error":result.get("error"),"result":result})).unwrap();
                             assert!(automation::response("", &reply));
                         } else if message.misc().refresh_video() {
                             let mut frame = worker_state.frame.lock().unwrap();
@@ -202,6 +220,14 @@ mod tests {
             json!({"process_name":"testchat"}).as_object().unwrap(),
         )
         .unwrap();
+        for (args, count) in [(json!({}), 3), (json!({"include_auxiliary":true}), 7)] {
+            let listed =
+                automation::call(id, &s, &state, "list_windows", args.as_object().unwrap())
+                    .unwrap();
+            let windows = listed["structuredContent"]["windows"].as_array().unwrap();
+            assert_eq!(windows.len(), count);
+            assert_eq!(windows[1]["focusable"], false);
+        }
         let token = found["structuredContent"]["windows"][0]["window_id"]
             .as_str()
             .unwrap();
@@ -295,6 +321,41 @@ mod tests {
             );
         }
 
+        let raw = desktop::input(
+            &s,
+            &state,
+            "keyboard_input",
+            json!({"text":"中\n文"}).as_object().unwrap(),
+        )
+        .unwrap();
+        assert!(raw["structuredContent"]["warning"].is_string());
+        assert_eq!(
+            observed_rx
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .key_event()
+                .seq(),
+            "中\n文"
+        );
+        let multiline = json!({"text":"中文\r\n\n结尾\n","newline_mode":"enter"});
+        desktop::input(&s, &state, "keyboard_input", multiline.as_object().unwrap()).unwrap();
+        for expected in ["中文", "", "", "结尾", ""] {
+            let event = observed_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            let key = event.key_event();
+            if expected.is_empty() {
+                assert_eq!(key.control_key(), ControlKey::Return);
+            } else {
+                assert_eq!(key.seq(), expected);
+            }
+        }
+        let fresh = desktop::screenshot(
+            id,
+            &s,
+            &state,
+            json!({"request_fresh_frame":true}).as_object().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fresh["structuredContent"]["frame_id"], 3);
         let shot = desktop::screenshot(id, &s, &state, &Map::new()).unwrap();
         assert_eq!(shot["structuredContent"]["width"], 2000);
         assert_eq!(shot["structuredContent"]["scale_x"], 1.0);
@@ -327,11 +388,33 @@ mod tests {
         .unwrap();
         assert_eq!(observation["structuredContent"]["uia"]["skipped"], true);
         assert!(observation["structuredContent"].get("ocr").is_none());
-        let capabilities = DesktopBackend {
+        let backend = DesktopBackend {
             address: "127.0.0.1:59940".parse().unwrap(),
-        }
-        .call("get_capabilities", &Map::new())
-        .unwrap();
+        };
+        let frame = state.frame.lock().unwrap().as_ref().unwrap().sequence;
+        let drag = json!({"session":id.to_string(),"x":2,"y":1,"to_x":10,"to_y":5,
+            "duration_ms":50,"screenshot_after":true,"settle_ms":0});
+        let dragged = backend
+            .call("mouse_drag", drag.as_object().unwrap())
+            .unwrap();
+        assert_eq!(dragged["structuredContent"]["queued"], true);
+        assert_eq!(
+            dragged["structuredContent"]["screen"]["frame_id"],
+            frame + 1
+        );
+        assert_eq!(observed_rx.try_iter().last().unwrap().mouse_event().x, 10);
+        let session = json!({"session":id.to_string()});
+        assert!(backend
+            .call("clipboard_get", session.as_object().unwrap())
+            .is_err());
+        *state.clipboard.lock().unwrap() = Some((Instant::now(), "received".into()));
+        let clipboard = backend
+            .call("clipboard_get", session.as_object().unwrap())
+            .unwrap();
+        assert_eq!(clipboard["structuredContent"]["text"], "received");
+        assert_eq!(clipboard["structuredContent"]["source"], "last_received");
+        assert!(clipboard["structuredContent"]["received_age_ms"].is_number());
+        let capabilities = backend.call("get_capabilities", &Map::new()).unwrap();
         assert!(capabilities["structuredContent"].get("ocr").is_none());
         assert!(capabilities["structuredContent"]
             .get("ocr_details")
@@ -352,10 +435,61 @@ mod tests {
             assert!(observed_rx.try_recv().is_err());
             assert!(uia_rx.try_recv().is_err());
         }
+        ui_tree.lock().unwrap()["error"] = json!("UIA_TREE_UNAVAILABLE: window changed");
+        let busy = automation::call(id, &s, &state, "get_ui_tree", &Map::new()).unwrap();
+        assert_eq!(busy["structuredContent"]["available"], false);
+        ui_tree
+            .lock()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("error");
         let button = json!({"element_id":"button","name":"Save","automation_id":"save",
             "control_type":"Button","enabled":true,"offscreen":false,"password":false,
             "bounds":{"x":10,"y":0,"width":20,"height":8},"patterns":["Invoke"]});
         ui_tree.lock().unwrap()["elements"] = json!([button]);
+        let compact = automation::call(
+            id,
+            &s,
+            &state,
+            "get_ui_tree",
+            json!({"format":"compact_text"}).as_object().unwrap(),
+        )
+        .unwrap();
+        let row: Value =
+            serde_json::from_str(compact["structuredContent"]["text"].as_str().unwrap()).unwrap();
+        let lean = json!({"element_id":row[0],"return_uia":"none","return_screenshot":"none"});
+        let frame = state.frame.lock().unwrap().as_ref().unwrap().sequence;
+        let invoked = automation::call(
+            id,
+            &s,
+            &state,
+            "invoke_ui_element",
+            lean.as_object().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            uia_rx.recv_timeout(Duration::from_secs(1)).unwrap()["operation"],
+            "invoke"
+        );
+        assert_eq!(
+            invoked["structuredContent"]["verification"]["new_frame"],
+            false
+        );
+        assert!(invoked["structuredContent"]["uia"].is_null());
+        assert!(invoked["structuredContent"].get("screen").is_none());
+        assert_eq!(
+            state.frame.lock().unwrap().as_ref().unwrap().sequence,
+            frame
+        );
+        assert!(automation::call(
+            id,
+            &s,
+            &state,
+            "invoke_ui_element",
+            lean.as_object().unwrap()
+        )
+        .is_err());
         let found = automation::call(
             id,
             &s,
@@ -369,6 +503,15 @@ mod tests {
         let clicked =
             automation::call(id, &s, &state, "click_text", query.as_object().unwrap()).unwrap();
         assert_eq!(clicked["structuredContent"]["action"]["acknowledged"], true);
+        assert_eq!(
+            clicked["structuredContent"]["verification"]["new_frame"],
+            true
+        );
+        assert_eq!(clicked["structuredContent"]["uia"]["available"], true);
+        assert_eq!(
+            state.frame.lock().unwrap().as_ref().unwrap().sequence,
+            frame + 2
+        );
         assert_eq!(
             uia_rx.recv_timeout(Duration::from_secs(1)).unwrap()["operation"],
             "invoke"

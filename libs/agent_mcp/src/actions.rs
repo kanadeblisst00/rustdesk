@@ -7,6 +7,18 @@ pub struct Action {
     pub delay_ms: u64,
 }
 
+pub fn validate_newlines(args: &Map<String, Value>) -> Result<(), String> {
+    if args.get("newline_mode").and_then(Value::as_str) == Some("enter")
+        && args
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.matches('\n').count() > 128)
+    {
+        return Err("Too many Enter keys in one input (maximum 128)".into());
+    }
+    Ok(())
+}
+
 pub fn prepare(session: &str, args: &Map<String, Value>) -> Result<Vec<Action>, String> {
     let tools = catalog::tools();
     let batch = tools
@@ -31,6 +43,9 @@ pub fn prepare(session: &str, args: &Map<String, Value>) -> Result<Vec<Action>, 
             .find(|t| t["name"] == name)
             .ok_or("Unknown action")?;
         catalog::validate(&tool["inputSchema"], &json!(arguments), "action")?;
+        if name == "keyboard_input" {
+            validate_newlines(&arguments)?;
+        }
         let delay_ms = action["delay_ms"].as_u64().unwrap_or(0);
         total_delay += delay_ms;
         if total_delay > 10000 {
@@ -60,6 +75,7 @@ mod tests {
         assert_eq!(steps[0].delay_ms, 200);
         assert_eq!(steps[1].arguments["session"], "s");
         for invalid in [
+            json!({"name":"keyboard_input","arguments":{"text":"\n".repeat(129),"newline_mode":"enter"}}),
             json!({"name":"disconnect_device","arguments":{}}),
             json!({"name":"mouse_click","arguments":{"x":1}}),
             json!({"name":"keyboard_input","arguments":{"session":"other","text":"bad"}}),

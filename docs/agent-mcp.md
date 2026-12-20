@@ -170,6 +170,8 @@ Windows 可将 `command` 改成 Python 可执行文件的绝对路径。stdout �
 
 桌面操作先确认目标应用，再观察控件并操作。Windows 可先用 `list_windows` 按 `title` / `process_name` 筛选运行中的窗口，选择唯一的 `window_id` 后调用 `focus_window`；只有返回 `focused:true` 才表示观察到了目标前台窗口，并不证明输入框已经获得焦点。`get_foreground_window` 不遍历控件树。窗口 ID 绑定会话，30 秒过期，重连后失效；窗口操作需要被控端更新。Windows 可能拒绝激活，此时用任务栏 UIA 或截图重新定位。
 
+`list_windows` 默认隐藏伪控制台、宽或高不超过 1 像素的非最小化窗口，以及无标题、非前台且未最小化的极小辅助窗口（短边不超过 4 像素或两边均不超过 24 像素）。需要排查时传 `include_auxiliary:true`。这类窗口没有可用于激活的 ID，返回 `focusable:false`。其余窗口仍校验句柄、进程启动时间、类名和标题。
+
 截图默认保留原始分辨率，可显式用 `max_width` 降采样。输入坐标是所选显示器的原始像素坐标；服务端会加上多显示器桌面原点（允许负原点）。截图同时返回 `coordinate_space` 与 `image_to_display` 映射，有裁剪或缩放时：
 
 ```text
@@ -179,19 +181,25 @@ Windows 可将 `command` 改成 Python 可执行文件的绝对路径。stdout �
 
 `frame_id` 可作为下次 `after_frame`，等待新帧；`frame_age_ms` 表示缓存年龄。截图优先使用解码帧并正确处理 BGRA/RGBA 与行对齐；GPU 不提供可读帧时使用 RustDesk 远端截图协议。旧版 GPU-only 远端不支持该协议时返回明确错误，不伪造图片。请求 ID 与手动截图隔离。
 
-同一窗口重连会清除旧连接的截图、剪贴板、目录、PTY 和文件 job 缓存；观察到新的 `connection_ready` 后重新获取状态，截图游标从 0 开始，重新打开 PTY，不沿用旧 job ID。
+需要跳过缓存时，远程 `screenshot` 可传 `request_fresh_frame:true`，请求刷新并等待比调用时缓存更新的帧。`mouse_drag` 和 `execute_actions` 可传 `screenshot_after:true`，在请求新帧前等待 `settle_ms`（默认 200，可设 0–2000 毫秒）。这段时间不能保证输入已经落到控件，仍要检查画面或控件值。
+
+同一窗口重连会清除旧连接的截图、剪贴板、目录、PTY 和文件 job 缓存；观察到新的 `connection_ready` 后重新获取状态，截图游标从 0 开始，重新打开 PTY，不沿用旧 job ID。网络质量更新只保留最新一条，在 `get_connection_info.latest_quality` 查看，不再占用 256 条业务事件缓冲或推进事件游标。
+
+远程 `keyboard_input` 默认原样传输 Unicode。Windows 上部分富文本框会忽略字符换行。仅在确认目标为多行编辑器后，才可显式设置 `newline_mode:"enter"`，将 LF、CRLF 转成 Enter 键，保留连续空行和末尾换行。单次最多 128 个 Enter。**这可能发送聊天消息或提交表单。** 中断后可能已输入部分内容，应先检查目标再决定后续操作。
 
 `keyboard_hotkey` 示例：`{"session":"<UUID>","keys":["Ctrl","c"]}`。`Meta`、`Win`、`LWin`、`Super`、`Cmd` 可用于单键或组合键。`execute_actions` 最多 20 个输入/剪贴板动作；各步骤可设 `delay_ms`（每步最多 2000、总计最多 10000）。可选 `expected_window` 在每步之前检查前台窗口身份，`screenshot_after:true` 在结束或部分失败后取得新截图。窗口检查不是原子输入保障，用户仍可能在检查后切换焦点。
 
 批次预校验所有参数，执行中失败即停，无回滚。返回每步排队结果、`failed_index`（失败时）、`queue_wait_ms` 和可选屏幕证据；`queued:true` / `queued_actions` 只代表本地传输队列接受，不表示远端已处理，更不表示消息已发送。截图失败单独返回 `screenshot_error`，不要把未验证当成功。同一桌面 UUID 的输入、剪贴板和 UIA/窗口操作按 FIFO 等待，最多 8 个等待者、最多等 10 秒；重连、权限撤销或等待超时取消尚未执行的请求。文件/终端会话的并发行为不变，截图和事件读取仍走独立路径。不同 UUID、其他控制端与人工操作仍需调用方协调。
 
-`clipboard_get` 读取最近收到的远端文本；`clipboard_set` 可向远端写入文本，会覆盖远端文本剪贴板，既不粘贴也不按回车。对已聚焦的自定义输入框，可在短批次内显式执行 `clipboard_set`、适当等待、`Ctrl+v`，再验证输入内容。不要在输入结果不确定时自动改用粘贴，避免重复文字或重复发送。流程选择与分析纠偏见 [桌面操作优化说明](agent-mcp-desktop-workflow.md)。
+`clipboard_get` 返回最近收到的远端文本、来源 `source:"last_received"` 和接收至今的 `received_age_ms`。写入后远端可能不回传，缓存内容可能仍是旧值。可观察 `clipboard_changed` 事件并检查目标控件。`clipboard_set` 可向远端写入文本，会覆盖远端文本剪贴板，既不粘贴也不按回车。对已聚焦的自定义输入框，可在短批次内显式执行 `clipboard_set`、适当等待、`Ctrl+v`，再验证输入内容。不要在输入结果不确定时自动改用粘贴，避免重复文字或重复发送。流程选择与分析纠偏见 [桌面操作优化说明](agent-mcp-desktop-workflow.md)。
 
 Windows 组合热键显式按下修饰键和主键，先释放主键，再反向释放修饰键；中途失败也会尝试释放已经排队按下的键。字母/数字主键使用 Windows 虚拟按键编码，避免输入法或字符映射把 `Meta+r` 变成单独的 Windows 键。单键与其他平台保留原来的输入路径。
 
 ### Windows UIA
 
 `get_ui_tree` 默认返回被控 Windows 的**前台窗口**控件树，也可用 `scope:"taskbar"` 只扫描主/副显示器任务栏及其中暴露的托盘控件。包括名称、AutomationId、控件类型、父子关系、边界、可用 Pattern、焦点、非密码值和 Toggle 状态。最多 512 个节点、12 层；`truncated` 和 `unavailable_nodes` 标明不完整结果。树只保留与所选显示器相交的可见控件，`bounds` 已转换为显示器相对原始像素；`desktop_bounds` 保留 Windows 物理桌面坐标。负原点和 DPI 缩放不需要 agent 再计算。窗口枚举工具的 `bounds` 则是全桌面物理坐标，需结合显示器原点使用。
+
+`get_ui_tree` 可传 `format:"compact_text"`。返回的 `columns` 标明列顺序，`text` 每行是一个 JSON 数组，保留快照 ID、显示器内边界、模式、焦点和状态，省略完整节点和父子关系。`interactive_only:true` 过滤无名、无模式、无焦点且非密码的 Pane、Group、Separator。需要完整层级时使用默认 JSON 且关闭过滤。这两个选项只影响控制端输出，远端遍历上限不变。
 
 `get_ui_state` 默认组合 UIA 与截图；可设 `include_uia:false` 跳过控件树。UIA 支持取决于应用及控件实现，不能仅按 Qt/Electron 等框架一概判定。图标应使用暴露的 UIA 标签或调用方视觉模型；没有可访问标签时，服务不会从图像中自动提取文字。
 
@@ -204,10 +212,12 @@ OCR 功能已移除：`get_screen_text`、`find_text` 和 `include_ocr` 参数�
 1. `get_ui_state(session)` 返回 `uia`、`screen` 和 MCP 图片。UIA 不可用时仍可返回截图。
 2. `find_ui_element(session, text, exact?, ignore_case?, automation_id?, control_type?)` 匹配 UIA 控件名称，并同时满足提供的选择条件。`find_element` 是相同实现的别名。默认子串匹配、忽略大小写；`exact:true` 做完整文本匹配。无匹配时返回截图供 agent 的视觉模型判断，不在服务内调用视觉模型。
 3. `invoke_ui_element(session, element_id, action?)` 优先 InvokePattern，再 TogglePattern；可显式指定 `action:"invoke"` 或 `"toggle"`。`set_ui_value(session, element_id, value)` 使用 ValuePattern，拒绝只读或密码控件。`element_id` 是会话内最新 UIA 快照生成的临时 ID，30 秒后失效；重新取树、切换显示器或重连后应重新查找。被控端再次核对运行时 ID、名称、AutomationId 和控件类型，避免使用已消失/替换的控件。
-4. `click_text` 只查 UIA 控件名称。多个匹配时返回错误和匹配列表，需核对后显式传入从 0 开始的 `match_index`。目标优先使用 Invoke/Toggle；没有这些 Pattern 时重新读取控件边界、核验身份后点击中心。无匹配时返回错误和截图，不猜测点击坐标。
-5. 三个新操作工具均返回 `action` / `action_error`、操作后 UIA、更新截图和 `verification.uia_changed/new_frame`。`task_success:null` 明确表示仍需 agent 判断任务是否成功；新帧不一定代表界面变化，UIA 变化也不等同于业务成功。动作超时可能已经生效，**不自动补点或重试**。
+4. `click_text` 只查 UIA 控件名称。多个匹配时返回错误和匹配列表，需核对后显式传入从 0 开始的 `match_index`。目标优先使用 Invoke/Toggle；没有这些 Pattern 时重新读取控件边界、核验身份后点击中心。无匹配时默认返回错误和截图，不猜测点击坐标。
+5. 三个操作工具默认返回 `action` / `action_error`、操作后 UIA、更新截图和 `verification.uia_changed/new_frame`。`task_success:null` 明确表示仍需 agent 判断任务是否成功；新帧不一定代表界面变化，UIA 变化也不等同于业务成功。动作超时可能已经生效，**不自动补点或重试**。
 
-各工具的 `timeout_ms` 控制初次截图等待（默认 3000，最多 10000 毫秒）；动作前复查和动作后截图最多等 3000 毫秒。UIA 请求等待最多 10 秒，被控辅助进程最多 8 秒。UIA 不可用结果缓存 30 秒，重连立即清除。脚本输入经 stdin 作为 JSON 传入，不能把远端文字当 PowerShell 代码执行；脚本没有动态命令执行接口。
+`click_text`、`invoke_ui_element`、`set_ui_value` 可分别用 `return_uia:"none"` 和 `return_screenshot:"none"` 跳过操作后取树和附图，两项默认均为 `"full"`。可设 `settle_ms`（默认 0，最多 2000 毫秒）延后观察。关闭取树后旧快照失效。关闭附图仍保留坐标回退前的刷新和目标身份检查。跳过的观察不能证明操作成功。
+
+各工具的 `timeout_ms` 控制初次截图等待（默认 3000，最多 10000 毫秒）；动作前复查和动作后截图最多等 3000 毫秒。UIA 请求等待最多 10 秒，被控辅助进程最多 8 秒。仅非 Windows 平台或 UIA 查询无响应的结果缓存 30 秒，重连立即清除。单个窗口或控件的临时错误允许立即重新观察。脚本输入经 stdin 作为 JSON 传入，不能把远端文字当 PowerShell 代码执行；脚本没有动态命令执行接口。
 
 线协议使用 `Message` 的私有 protobuf length-delimited 字段 **50001**，内含版本标识 `rustdesk-uia/1`、随机请求 ID、固定操作及 JSON 数据，最大 1 MiB。旧版忽略此未知字段后，控制端报告 UIA 不可用，需通过截图观察；没有修改 `hbb_common` 子模块或复用聊天、剪贴板、终端通道。该字段属于本 fork 的扩展，合并其他 fork 协议前需检查字段冲突。
 

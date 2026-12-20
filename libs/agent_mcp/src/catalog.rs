@@ -61,11 +61,15 @@ pub fn tools() -> Vec<Value> {
         ("to_x", integer(0, 65535)),
         ("to_y", integer(0, 65535)),
         ("duration_ms", integer(50, 5000)),
+        ("screenshot_after", boolean()),
+        ("settle_ms", integer(0, 2000)),
+        ("timeout_ms", integer(100, 3000)),
     ]);
     let mut shot = vec![
         ("display", integer(0, 63)),
         ("max_width", integer(64, 32768)),
         ("after_frame", integer(0, i64::MAX)),
+        ("request_fresh_frame", boolean()),
         ("timeout_ms", integer(0, 30000)),
     ];
     shot.push((
@@ -92,17 +96,17 @@ pub fn tools() -> Vec<Value> {
         tool("submit_2fa","Submit the remote 2FA code without trusting this device permanently.",true,false,vec![("code",json!({"type":"string","minLength":1,"maxLength":32}))],&["code"]),
         tool("list_displays","List remote displays including their desktop origins and dimensions.",true,true,vec![],&[]),
         tool("select_display","Subscribe to a remote display. Wait for a frame before input.",true,false,vec![("display",integer(0,63))],&["display"]),
-        tool("screenshot","Return actual remote pixels as MCP image content at original resolution by default. Optional crop/downscale. Map image clicks with x=origin_x+image_x*scale_x, y=origin_y+image_y*scale_y; do not guess from a text description.",true,true,shot,&[]),
+        tool("screenshot","Return actual remote pixels as MCP image content at original resolution by default. Optional crop/downscale. Use request_fresh_frame=true to refresh and wait for a frame newer than the current cache. Map image clicks with x=origin_x+image_x*scale_x, y=origin_y+image_y*scale_y; do not guess from a text description.",true,true,shot,&[]),
         tool("mouse_move","Move the pointer to display-relative original pixel coordinates.",true,false,xy(),&["x","y"]),
         tool("mouse_click","Click at display-relative original pixel coordinates.",true,false,click,&["x","y"]),
-        tool("mouse_drag","Drag with the left button; release is attempted even on failure.",true,false,drag,&["x","y","to_x","to_y"]),
+        tool("mouse_drag","Drag with the left button; release is attempted even on failure. Remote screenshot_after waits settle_ms (default 200) then requests a new frame.",true,false,drag,&["x","y","to_x","to_y"]),
         tool("mouse_scroll","Scroll at a position. dx/dy use RustDesk wheel units (positive means left/up).",true,false,{
             let mut p=xy();p.extend([("dx",integer(-100,100)),("dy",integer(-100,100))]);p
         },&["x","y","dy"]),
-        tool("keyboard_input","Queue Unicode text for the currently focused remote control. Confirm foreground and input focus first; queued is not text acceptance. For incompatible custom controls explicitly use the remote clipboard/paste path, without retrying uncertain typing automatically.",true,false,vec![("text",text())],&["text"]),
+        tool("keyboard_input","Queue Unicode text for the currently focused remote control. Confirm foreground and input focus first; queued is not text acceptance. Remote newline_mode=enter emits actual Enter keys for LF/CRLF (max 128) ONLY for a confirmed multiline editor. May submit forms or send messages. Default text sends unmodified Unicode. Never retry uncertain typing automatically.",true,false,vec![("text",text()),("newline_mode",choice(&["text","enter"]))],&["text"]),
         tool("keyboard_hotkey","Press a key with optional Ctrl, Alt, Shift or Meta modifiers. Meta/Win/LWin/Super/Cmd are aliases, including as standalone keys. Examples: [Ctrl,c], [Enter], [Win], [Meta,r].",true,false,
             vec![("keys",json!({"type":"array","items":{"type":"string","minLength":1,"maxLength":20},"minItems":1,"maxItems":5}))],&["keys"]),
-        tool("clipboard_get","Read the most recent TEXT clipboard received from this remote session, never the controller's local clipboard.",true,true,vec![],&[]),
+        tool("clipboard_get","Read the last TEXT received from this remote session and its age. This can be stale. clipboard_set has no guaranteed echo. Watch clipboard_changed for received updates.",true,true,vec![],&[]),
         tool("clipboard_set","Replace the REMOTE text clipboard with UTF-8 text, respecting clipboard permissions. Does not paste, press Enter, or alter the controller clipboard. After focusing the intended input, use Ctrl+v; queued does not acknowledge remote clipboard application.",true,false,vec![("text",text())],&["text"]),
         tool("terminal_open","Open or reattach a PTY using the same terminal_id. The remote default shell is selected by the peer (Windows may use pwsh, powershell or cmd); verify its prompt before using shell syntax. Wait up to timeout_ms (default 3000) for the remote opened acknowledgement; queued/starting is not ready. Repeating an active ID only observes it. After reconnect explicitly reopen the same ID; a lost service may create a new shell, never replay commands.",true,false,
             vec![("terminal_id",integer(1,2147483647)),("rows",integer(1,500)),("cols",integer(1,1000)),("timeout_ms",integer(0,10000))],&["terminal_id"]),
@@ -166,9 +170,9 @@ pub fn tools() -> Vec<Value> {
         })
         .collect();
     tools.push(
-        tool("execute_actions","Queue up to 20 observed desktop input/clipboard actions sequentially. delay_ms waits after a step (max 2000 per step, 10000 total). Optional expected_window checks foreground before each step; these are not atomic delivery guarantees. Stops on error with per-step queue results; screenshot_after attaches fresh screen evidence on success or failure. Never batch navigation to unseen controls or automatically retry uncertain sends.",true,false,
+        tool("execute_actions","Queue up to 20 observed desktop input/clipboard actions sequentially. delay_ms waits after a step (max 2000 per step, 10000 total). Optional expected_window checks foreground before each step; these are not atomic delivery guarantees. Stops on error with per-step queue results; screenshot_after waits settle_ms (default 200) before requesting fresh evidence on success or failure. Never batch navigation to unseen controls or automatically retry uncertain sends.",true,false,
             vec![("actions",json!({"type":"array","minItems":1,"maxItems":20,"items":{"oneOf":variants}})),
-                ("expected_window",string()),("screenshot_after",boolean()),("display",integer(0,63)),("timeout_ms",integer(100,10000))],&["actions"])
+                ("expected_window",string()),("screenshot_after",boolean()),("settle_ms",integer(0,2000)),("display",integer(0,63)),("timeout_ms",integer(100,10000))],&["actions"])
     );
     let observation = || {
         vec![
@@ -198,23 +202,34 @@ pub fn tools() -> Vec<Value> {
         p
     };
     tools.extend([
-        tool("list_windows", "List visible/minimized top-level remote Windows windows without walking UIA. Filter title/process_name case-insensitively (substring unless exact=true); ambiguous matches require choosing a window_id. IDs are session-scoped and expire after 30 seconds. Does not launch apps or enumerate unlaunched pinned icons.", true, true, vec![("title",string()),("process_name",string()),("exact",boolean())], &[]),
+        tool("list_windows", "List visible/minimized top-level remote Windows windows without walking UIA. Filter title/process_name case-insensitively (substring unless exact=true); ambiguous matches require choosing a window_id. IDs are session-scoped and expire after 30 seconds. Tiny helper windows are hidden unless include_auxiliary=true. Auxiliary windows cannot be focused.", true, true, vec![("title",string()),("process_name",string()),("exact",boolean()),("include_auxiliary",boolean())], &[]),
         tool("get_foreground_window", "Read the remote Windows foreground title, process identity and desktop bounds without a UIA tree. Observation only; does not prove input/control focus or completion.", true, true, vec![], &[]),
         tool("focus_window", "Restore and request activation of a window_id returned by list_windows/get_foreground_window. Rejects stale identities and reports observed focus; Windows may deny activation. No forced focus bypass or application launch. Optional screenshot_after adds fresh evidence.", true, false, vec![("window_id",string()),("screenshot_after",boolean()),("display",integer(0,63)),("timeout_ms",integer(100,10000))], &["window_id"]),
-        tool("get_ui_tree", "Read bounded remote Windows UIA controls in scope foreground_window (default) or taskbar (including exposed tray controls). Icon labels depend on accessibility providers. Coordinates are original display pixels; IDs expire with the snapshot.", true, true, vec![("display",integer(0,63)),("scope",choice(&["foreground_window","taskbar"]))], &[]),
+        tool("get_ui_tree", "Read bounded remote Windows UIA controls in scope foreground_window (default) or taskbar (including exposed tray controls). Icon labels depend on accessibility providers. Coordinates are original display pixels; IDs expire with the snapshot. compact_text returns one row per control. interactive_only hides unnamed decorative containers.", true, true, vec![("display",integer(0,63)),("scope",choice(&["foreground_window","taskbar"])),("format",choice(&["json","compact_text"])),("interactive_only",boolean())], &[]),
         tool("get_ui_state", "Return a screenshot and optional UIA controls. include_uia defaults true; disable it to skip unavailable or unnecessary control trees. Use screenshot vision for targets without accessible labels.", true, true, {let mut p=observation();p.extend([("scope",choice(&["foreground_window","taskbar"])),("include_uia",boolean())]);p}, &[]),
         tool("find_ui_element", "Find visible UIA controls by accessible name and optional automation_id/control_type. If unavailable or unmatched, inspect the included screenshot with vision.", true, true, query(), &["text"]),
         tool("find_element", "Alias of find_ui_element: match accessible UIA control names and selectors.", true, true, query(), &["text"]),
-        tool("click_text", "Find and activate a unique UIA control by accessible name. Prefer InvokePattern/TogglePattern, otherwise click the verified bounds. Ambiguous text requires match_index. Returns post-action UIA and a fresh screenshot; never retries an uncertain action.", true, false, {
+        tool("click_text", "Find and activate a unique UIA control by accessible name. Prefer InvokePattern/TogglePattern, otherwise click the verified bounds. Ambiguous text requires match_index. By default returns post-action UIA and a fresh screenshot; never retries an uncertain action.", true, false, {
             let mut p=query();p.push(("match_index",integer(0,511)));p
         }, &["text"]),
         tool("invoke_ui_element", "Activate a UIA element from the latest snapshot using InvokePattern or TogglePattern; action=toggle explicitly requests TogglePattern. Returns post-action verification.", true, false, {
             let mut p=observation();p.extend([("element_id",string()),("action",choice(&["auto","invoke","toggle"]))]);p
         }, &["element_id"]),
-        tool("set_ui_value", "Set an editable UIA control using ValuePattern. Read-only and password controls are rejected. Returns post-action UIA state and screenshot.", true, false, {
+        tool("set_ui_value", "Set an editable UIA control using ValuePattern. Read-only and password controls are rejected. By default returns post-action UIA state and screenshot.", true, false, {
             let mut p=observation();p.extend([("element_id",string()),("value",string())]);p
         }, &["element_id","value"]),
     ]);
+    for tool in &mut tools {
+        if matches!(
+            tool["name"].as_str(),
+            Some("click_text" | "invoke_ui_element" | "set_ui_value")
+        ) {
+            let properties = &mut tool["inputSchema"]["properties"];
+            properties["return_uia"] = json!({"type":"string","enum":["full","none"],"default":"full","description":"Skip the post-action UIA query with none. Target validation remains mandatory."});
+            properties["return_screenshot"] = json!({"type":"string","enum":["full","none"],"default":"full","description":"Omit screenshot evidence with none. Never infer task success from an acknowledgement."});
+            properties["settle_ms"] = integer(0, 2000);
+        }
+    }
     tools.extend(crate::process::tools());
     tools.extend(crate::workspace::tools());
     #[cfg(feature = "local")]

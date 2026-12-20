@@ -299,9 +299,10 @@ pub(super) fn call(
                         .lock()
                         .unwrap()
                         .as_ref()
-                        .map(|text| success(json!({"text":text})))
+                        .map(|(received, text)| success(json!({"text":text,
+                            "source":"last_received","received_age_ms":received.elapsed().as_millis()})))
                         .ok_or_else(|| {
-                            "No remote clipboard text received for this session".into()
+                            "No remote clipboard text received for this session. Writes are not echoed reliably. Wait for clipboard_changed or inspect the destination".into()
                         });
                 }
                 let mut msg = Message::new();

@@ -5,6 +5,24 @@ pub(super) struct State {
     entries: Mutex<HashMap<String, (Instant, Value)>>,
 }
 
+fn auxiliary(window: &Value) -> bool {
+    if window["class_name"] == "PseudoConsoleWindow" {
+        return true;
+    }
+    if window["minimized"] == true {
+        return false;
+    }
+    let bounds = &window["bounds"];
+    let (Some(width), Some(height)) = (bounds["width"].as_i64(), bounds["height"].as_i64()) else {
+        return false;
+    };
+    width <= 1
+        || height <= 1
+        || (window["foreground"] != true
+            && window["title"].as_str().is_some_and(str::is_empty)
+            && (width <= 4 || height <= 4 || (width <= 24 && height <= 24)))
+}
+
 impl State {
     pub fn clear(&self) {
         self.entries.lock().unwrap().clear();
@@ -12,7 +30,7 @@ impl State {
 
     fn remember(&self, window: &Value) -> Value {
         let mut public = window.clone();
-        if model::validate_window(window).is_err() {
+        if auxiliary(window) || model::validate_window(window).is_err() {
             public["focusable"] = json!(false);
             return public;
         }
@@ -93,6 +111,7 @@ pub(super) fn call(
             .ok_or("Invalid remote window list")?;
         let matches: Vec<_> = windows
             .iter()
+            .filter(|w| flag(args, "include_auxiliary") || !auxiliary(w))
             .filter(|w| {
                 ["title", "process_name"].iter().all(|key| {
                     args.get(*key).and_then(Value::as_str).map_or(true, |text| {

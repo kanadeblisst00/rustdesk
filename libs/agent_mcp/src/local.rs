@@ -200,6 +200,14 @@ impl<P: Provider> Registry<P> {
         {
             return Err("Tool is not supported by local desktop sessions".into());
         }
+        if (name == "keyboard_input"
+            && args.get("newline_mode").and_then(Value::as_str) == Some("enter"))
+            || (name == "mouse_drag" && args.get("screenshot_after") == Some(&Value::Bool(true)))
+        {
+            return Err(
+                "Enter conversion and drag screenshots require a remote desktop session".into(),
+            );
+        }
         // One desktop queue shared by every local session. Stop/revocation bypass it.
         let _permit = self
             .desktop
