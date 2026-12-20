@@ -6,6 +6,7 @@ rust-version = "1.75"
 publish = false
 
 [dependencies]
+libc = "=0.2.171"
 log = "=0.4.22"
 
 [lib]

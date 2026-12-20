@@ -601,6 +601,10 @@ pub async fn start_server(is_server: bool, no_server: bool) {
     });
 
     if is_server {
+        #[cfg(target_os = "macos")]
+        if !crate::platform::macos::ensure_server_allowed_or_monitor(crate::is_server()) {
+            return;
+        }
         crate::common::set_server_running(true);
         std::thread::spawn(move || {
             if let Err(err) = crate::ipc::start("") {

@@ -39,10 +39,36 @@ pub mod gtk_sudo;
 ))]
 use hbb_common::sysinfo::System;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-use hbb_common::{message_proto::CursorData, sysinfo::Pid, ResultType};
+use hbb_common::{libc, log, message_proto::CursorData, sysinfo::Pid, ResultType};
 use std::sync::{Arc, Mutex};
 #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
 pub const SERVICE_INTERVAL: u64 = 300;
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[path = "breakdown.rs"]
+mod breakdown;
+
+#[cfg(not(debug_assertions))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) use breakdown::register_breakdown_handler;
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[allow(dead_code)]
+fn set_breakdown_config_option(key: &str, value: &str) {
+    hbb_common::config::Config::set_option(key.to_owned(), value.to_owned());
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[allow(dead_code)]
+fn notify_breakdown_system_message(_sig: i32, _info: &str) {
+    #[cfg(target_os = "linux")]
+    hbb_common::platform::linux::system_message(
+        "RustDesk",
+        &format!("Got signal {} and exit.{}", _sig, _info),
+        true,
+    )
+    .ok();
+}
 
 lazy_static::lazy_static! {
     static ref INSTALLING_SERVICE: Arc<Mutex<bool>>= Default::default();

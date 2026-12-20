@@ -716,6 +716,89 @@ fn get_active_user(t: &str) -> String {
 
 #[path = "macos_console_user.rs"]
 mod console_user;
+#[path = "macos_login_session.rs"]
+mod login_session;
+
+fn active_console_uid_for_server_gate() -> Option<u32> {
+    if let Ok((_, uid)) = console_user::get_active_user() {
+        return Some(uid);
+    }
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/dev/console")
+        .ok()
+        .map(|metadata| metadata.uid())
+}
+
+pub(crate) fn should_start_server_process() -> bool {
+    let euid = unsafe { hbb_common::libc::geteuid() };
+    if euid != 0 {
+        return true;
+    }
+    let session = login_session::current_cg_session();
+    let active_console_uid = active_console_uid_for_server_gate();
+    let allowed = login_session::should_run_server_for_session(euid, session, active_console_uid);
+    if !allowed {
+        log::info!(
+            "Skip macOS root server: on_console={:?}, login_done={:?}, active_console_uid={:?}",
+            session.on_console,
+            session.login_done,
+            active_console_uid
+        );
+    }
+    allowed
+}
+
+pub(crate) fn ensure_server_allowed_or_monitor(is_dedicated_server: bool) -> bool {
+    let euid = unsafe { hbb_common::libc::geteuid() };
+    if euid != 0 {
+        return true;
+    }
+    if !should_start_server_process() {
+        if is_dedicated_server {
+            std::process::exit(0);
+        }
+        return false;
+    }
+    if is_dedicated_server {
+        use std::sync::Once;
+        static MONITOR_ONCE: Once = Once::new();
+        MONITOR_ONCE.call_once(|| {
+            if let Err(err) = std::thread::Builder::new()
+                .name("macos-root-session".into())
+                .spawn(|| {
+                    let mut consecutive_disallowed = 0u8;
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                        let session = login_session::current_cg_session();
+                        let active_console_uid = active_console_uid_for_server_gate();
+                        if login_session::should_run_server_for_session(
+                            0,
+                            session,
+                            active_console_uid,
+                        ) {
+                            consecutive_disallowed = 0;
+                            continue;
+                        }
+                        consecutive_disallowed = consecutive_disallowed.saturating_add(1);
+                        if consecutive_disallowed >= 3 {
+                            log::info!(
+                                "Exit macOS root --server after leaving pre-login console session: on_console={:?}, login_done={:?}, active_console_uid={:?}",
+                                session.on_console,
+                                session.login_done,
+                                active_console_uid
+                            );
+                            log::logger().flush();
+                            std::process::exit(0);
+                        }
+                    }
+                })
+            {
+                log::warn!("Failed to spawn macOS root session monitor: {}", err);
+            }
+        });
+    }
+    true
+}
 
 pub fn get_active_username() -> String {
     get_active_user("-l")

@@ -1,13 +1,22 @@
 //! Tests the production login detection modules without desktop SDK dependencies.
 #![allow(dead_code)]
 
+pub use libc;
 pub use log;
 use std::cell::RefCell;
 
+#[path = "../../src/platform/breakdown.rs"]
+mod breakdown;
 #[path = "../../src/platform/linux_session_user.rs"]
 mod linux_session_user;
+#[path = "../../src/platform/macos_login_session.rs"]
+mod macos_login_session;
 #[path = "../../src/platform/windows/session_user.rs"]
 mod windows_session_user;
+
+fn set_breakdown_config_option(_key: &str, _value: &str) {}
+
+fn notify_breakdown_system_message(_sig: i32, _info: &str) {}
 
 const CMD_LOGINCTL: &str = "loginctl";
 
@@ -116,5 +125,130 @@ mod tests {
     #[test]
     fn linux_no_active_user_is_prelogin_without_enumerating_passwd() {
         assert!(linux_session_user::is_prelogin(""));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_live_cg_session_query_matches_logged_in_guard() {
+        let session = macos_login_session::current_cg_session();
+        if session.login_done == Some(true) {
+            assert!(!macos_login_session::should_run_server_for_session(
+                0,
+                session,
+                Some(0),
+            ));
+            assert!(macos_login_session::should_run_server_for_session(
+                501,
+                session,
+                Some(501),
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    unsafe fn trigger_unmapped_segv_fault() {
+        let len = 16384;
+        let page = libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        );
+        assert_ne!(page, libc::MAP_FAILED);
+        assert_eq!(libc::munmap(page, len), 0);
+        let _ = std::ptr::read_volatile(page as *const u8);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn breakdown_signal_child_entry_point() {
+        let Ok(mode) = std::env::var("RUSTDESK_BREAKDOWN_CHILD_MODE") else {
+            return;
+        };
+        let marker = std::env::var("RUSTDESK_BREAKDOWN_MARKER").unwrap();
+        match mode.as_str() {
+            "software_raise" => {
+                breakdown::register_breakdown_handler(move || {
+                    std::fs::write(&marker, b"SOFTWARE_CALLBACK_OK").unwrap();
+                });
+                unsafe {
+                    libc::raise(libc::SIGSEGV);
+                }
+            }
+            "hardware_fault" => {
+                breakdown::register_breakdown_handler(move || {
+                    std::fs::write(&marker, b"HARDWARE_CALLBACK_OK").unwrap();
+                });
+                unsafe {
+                    trigger_unmapped_segv_fault();
+                }
+            }
+            "reentrant_fault" => {
+                breakdown::register_breakdown_handler(move || {
+                    std::fs::write(&marker, b"REENTRANT_ENTERED").unwrap();
+                    unsafe {
+                        trigger_unmapped_segv_fault();
+                    }
+                });
+                unsafe {
+                    trigger_unmapped_segv_fault();
+                }
+            }
+            other => panic!("unexpected child mode: {other}"),
+        }
+    }
+
+    #[cfg(unix)]
+    fn run_breakdown_child(mode: &str) -> (std::process::ExitStatus, Vec<u8>) {
+        let unique = format!(
+            "rustdesk-breakdown-test-{}-{}-{}",
+            mode,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let marker_path = std::env::temp_dir().join(unique);
+        let exe = std::env::current_exe().unwrap();
+        let status = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "tests::breakdown_signal_child_entry_point",
+                "--nocapture",
+            ])
+            .env("RUSTDESK_BREAKDOWN_CHILD_MODE", mode)
+            .env("RUSTDESK_BREAKDOWN_MARKER", &marker_path)
+            .status()
+            .unwrap();
+        let marker_bytes = std::fs::read(&marker_path).unwrap_or_default();
+        let _ = std::fs::remove_file(&marker_path);
+        (status, marker_bytes)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn breakdown_handler_propagates_sigsegv_instead_of_exit_zero() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let (sw_status, sw_marker) = run_breakdown_child("software_raise");
+        assert_eq!(sw_marker, b"SOFTWARE_CALLBACK_OK");
+        assert!(!sw_status.success());
+        assert_eq!(sw_status.code(), None);
+        assert_eq!(sw_status.signal(), Some(libc::SIGSEGV));
+
+        let (hw_status, hw_marker) = run_breakdown_child("hardware_fault");
+        assert_eq!(hw_marker, b"HARDWARE_CALLBACK_OK");
+        assert!(!hw_status.success());
+        assert_eq!(hw_status.code(), None);
+        assert_eq!(hw_status.signal(), Some(libc::SIGSEGV));
+
+        let (re_status, re_marker) = run_breakdown_child("reentrant_fault");
+        assert_eq!(re_marker, b"REENTRANT_ENTERED");
+        assert!(!re_status.success());
+        assert_eq!(re_status.code(), None);
+        assert_eq!(re_status.signal(), Some(libc::SIGSEGV));
     }
 }
