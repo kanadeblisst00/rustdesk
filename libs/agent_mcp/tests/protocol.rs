@@ -184,7 +184,7 @@ fn automation_tools_validate_targets_and_read_only_annotations() {
     }
     assert_eq!(backend.calls.load(Ordering::Relaxed), 0);
     let tools = catalog::tools();
-    assert_eq!(tools.len(), if cfg!(feature = "local") { 78 } else { 74 });
+    assert_eq!(tools.len(), if cfg!(feature = "local") { 79 } else { 75 });
     for tool in tools
         .iter()
         .filter(|t| rustdesk_agent_mcp::automation::is_tool(t["name"].as_str().unwrap()))

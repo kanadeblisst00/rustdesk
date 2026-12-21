@@ -42,7 +42,19 @@ pub fn tools() -> Vec<Value> {
     run["inputSchema"]["properties"]["cwd"] =
         json!({"type":"string","minLength":1,"maxLength":4096});
     run["inputSchema"]["required"] = json!(["session", "workspace_id", "job_id", "executable"]);
+    let mut bundle=run.clone();
+    bundle["name"]=json!("run_workspace_bundle");
+    bundle["description"]=json!("Create a new workspace, upload 1–8 small UTF-8 files (16 KiB each, 64 KiB total), seal and run one durable command from source/. Supply unused workspace_id and job_id. Return requested artifacts up to 16 KiB each after verified success. Optional cleanup deletes only this new, fully collected workspace. Pending jobs stay durable. Query the same job_id on uncertain delivery. Repeat identical inputs with the same IDs to collect after completion. Never submit a replacement automatically.");
+    let props=&mut bundle["inputSchema"]["properties"];
+    if let Some(map)=props.as_object_mut() {map.remove("cwd");}
+    let path=json!({"type":"string","minLength":1,"maxLength":160});
+    props["files"]=json!({"type":"array","minItems":1,"maxItems":8,"description":"Each path is source/filename, one ASCII filename without subdirectories.","items":{"type":"object","additionalProperties":false,"required":["path","text"],"properties":{"path":path,"text":{"type":"string","maxLength":16384}}}});
+    props["artifacts"]=json!({"type":"array","minItems":0,"maxItems":8,"description":"Explicit artifacts/filename paths.","items":path});
+    props["cleanup"]=json!({"type":"boolean","default":false});
+    props["wait_ms"]["default"]=json!(3000);
+    bundle["inputSchema"]["required"]=json!(["session","workspace_id","job_id","executable","files"]);
     result.push(run);
+    result.push(bundle);
     result
 }
 
@@ -64,5 +76,6 @@ pub fn is_tool(name: &str) -> bool {
             | "publish_artifact"
             | "remove_workspace"
             | "run_workspace_process"
+            | "run_workspace_bundle"
     )
 }

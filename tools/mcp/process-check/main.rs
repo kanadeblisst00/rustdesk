@@ -51,6 +51,8 @@ mod presentation;
 mod worker;
 #[path = "../../../src/agent_mcp/process/wait.rs"]
 mod wait;
+#[path = "../../../src/agent_mcp/process/bundle.rs"]
+mod bundle;
 #[path = "../../../src/agent_mcp/process/workspace.rs"]
 mod workspace;
 #[path = "../../../src/agent_mcp/process/workspace_location.rs"]

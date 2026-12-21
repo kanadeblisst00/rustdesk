@@ -35,7 +35,7 @@ pub(super) fn observe() -> Value {
             if let Some(encoding) = tool["inputSchema"]["properties"].get_mut("encoding") {
                 encoding["enum"] = json!(["auto","utf-8","base64"]);
             }
-            if matches!(tool["name"].as_str(), Some("run_process" | "run_workspace_process")) {
+            if matches!(tool["name"].as_str(), Some("run_process" | "run_workspace_process" | "run_workspace_bundle")) {
                 if let Some(properties) = tool["inputSchema"]["properties"].as_object_mut() {
                     properties.remove("environment_script");
                     if let Some(shell) = properties.get_mut("shell") {

@@ -213,6 +213,7 @@ async fn handle(
     let waiting = message["method"] == "tools/call"
         && match message["params"]["name"].as_str() {
             Some("wait_for_event" | "wait_for_process" | "wait_for_session_ready") => true,
+            Some("run_workspace_bundle") => true,
             Some("run_process" | "run_workspace_process") => {
                 message["params"]["arguments"]["wait_ms"].as_u64().unwrap_or(0) > 0
             }

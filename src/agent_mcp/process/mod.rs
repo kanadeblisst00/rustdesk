@@ -18,6 +18,7 @@ mod retention;
 mod tests;
 mod worker;
 mod workspace;
+mod bundle;
 mod workspace_location;
 mod workspace_files;
 mod wait;
@@ -364,6 +365,13 @@ pub(crate) fn dispatch(
                 return environment::probe(&identity,&store,&request["arguments"]);
             }
             let args = &request["arguments"];
+            if operation == "run_workspace_bundle" {
+                let job = bundle::start(&store, args, |dir| identity.launch(dir))?;
+                drop(_lock);
+                let job = wait::after_start(&store, job, args["wait_ms"].as_u64().unwrap_or(3000))?;
+                let _collect = STORE_LOCK.lock().unwrap();
+                return Ok(bundle::finish(&store, args, job));
+            }
             let result = if rustdesk_agent_mcp::workspace::is_tool(operation) {
                 workspace::call(&store, operation, args, |dir| identity.launch(dir))
             } else if operation == "run_process" {

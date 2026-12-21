@@ -64,6 +64,29 @@ Windows 进程树在暂停状态加入 Job Object 后才恢复执行；用户令
 
 清单只允许关联工作区最后一个任务，防止后续构建覆盖文件后仍冒用旧任务 ID。它证明采集时的文件内容，不证明每个文件都由该命令生成；`command_success`、`source_unchanged_after_job`、`revision_verified` 分开报告。源码在命令运行中被修改、产物在采集后被改写，都需要调用方处理。工作区锁只协调 `run_workspace_process`，不会阻止用户或其他文件/终端工具写入；不是文件系统沙箱。
 
+### 一次调用运行小脚本
+
+两端都支持 `run_workspace_bundle` 时，可把短脚本、执行参数和需要取回的文件一起提交。以下示例使用授权 Windows 终端的 `cmd.exe`，例中的两个 ID 仅供首次运行使用。
+
+```json
+{
+  "session": "<terminal-session>",
+  "workspace_id": "quick-example-1",
+  "job_id": "quick-job-1",
+  "files": [{"path": "source/run.cmd", "text": "@echo off\r\necho hello>..\\artifacts\\out.txt\r\n"}],
+  "executable": "cmd.exe",
+  "args": ["/d", "/c", "run.cmd"],
+  "artifacts": ["artifacts/out.txt"],
+  "cleanup": true,
+  "wait_ms": 3000
+}
+```
+
+- 只能创建全新工作区，工作目录固定为 `source`。1–8 个 UTF-8 文件，每个最多 16 KiB，合计最多 64 KiB。可指定至多 8 个产物，每个最多 16 KiB。文件名仅用 ASCII 字母、数字、连字符、下划线及非首尾的点。禁止子目录和 Windows 保留设备名。大文件使用常规工作区工具。
+- 等待默认 3000 毫秒，最多 15000 毫秒。等待到期不取消作业。回执不明时，先以相同设备、身份和 `job_id` 查询状态。确认原作业存在后，携相同输入和两个原 ID 再次调用可收取结果，仅 `session` 与 `wait_ms` 可改变。禁止自动换 ID 重跑。如果准备阶段未完成，先检查原工作区。
+- 只在终态成功、源码未变且任务归属匹配后取回产物。检查 `bundle.artifacts` 中的 `data_base64`、`bytes` 和 `sha256`，以及顶层 `bundle_error`。命令退出码和收取结果分开表示。
+- 默认保留工作区。`cleanup:true` 先把已核对的产物保存到原作业记录，再按清单清理。出现额外文件、文件变化或清理错误时检查 `bundle.cleanup` 和 `cleanup_error`。只有 `removed` 代表已确认移除。`pending` 或 `not_confirmed` 需核查现场。删除作业记录前应先在客户端核实并保存所需产物。
+
 `write_workspace_file` 接受 `workspace_id`、`path`（如 `source/project.tar.gz`）、`offset`、`total_bytes`、整文件 `sha256` 和 `data_base64`。每片最多 16 KiB 原始字节，编码后最多 21848 字符；文件最多 512 MiB。顺序发送，按 `next_offset` 续传，同一片原样重试不会重复写入。最终校验通过才发布文件，默认不会覆盖已有不同内容；哈希不符时删除临时上传并从 0 重传。同一工作区最多 64 个未完成上传；删除工作区会一起清理临时上传。路径拒绝穿越和链接，父目录按需创建。目标文件系统须支持硬链接，以保证发布时不覆盖并发创建的目标；不支持时明确报错。
 
 `read_workspace_file` 接受 `workspace_id`、`path`、`offset`、`max_bytes`（最多 16384），返回原始 base64、`chunk_sha256`、`next_offset`、`eof`。两种工具都要求工作区没有活动/未知租约，沿用终端用户的原有权限，无需新增文件会话。下载产物时先保存 `get_artifact_manifest` 的整文件 SHA-256，拼接全部字节后核对，不能仅凭每片校验判断文件在整个下载期间未变化。

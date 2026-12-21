@@ -8,7 +8,7 @@ pub fn timeout(operation: &str, args: &Map<String, Value>) -> Duration {
         "wait_for_process" => Duration::from_millis(
             args.get("timeout_ms").and_then(Value::as_u64).unwrap_or(1000).min(60000) + 3000,
         ).max(Duration::from_secs(15)),
-        "run_process" | "run_workspace_process" | "write_workspace_file"
+        "run_process" | "run_workspace_process" | "run_workspace_bundle" | "write_workspace_file"
         | "seal_workspace" | "get_artifact_manifest" | "publish_artifact"
         | "reconcile_process" | "probe_environment" | "begin_workspace_download"
         | "finish_workspace_download" => Duration::from_secs(30),
@@ -19,7 +19,7 @@ pub fn timeout(operation: &str, args: &Map<String, Value>) -> Duration {
 pub fn failure(operation: &str, request_id: &str, args: &Map<String, Value>, delivery: &str,
     kind: &str, message: &str) -> String {
     let recovery = match operation {
-        "run_process" | "run_workspace_process" => "Reconnect to the SAME device and OS identity and query the SAME job_id. Never submit a replacement job automatically.",
+        "run_process" | "run_workspace_process" | "run_workspace_bundle" => "Reconnect to the SAME device and OS identity and query the SAME job_id. Never submit a replacement job automatically.",
         "write_workspace_file" => "Query get_workspace_upload with the SAME workspace_id, path, total_bytes and sha256. Confirm next_offset or the final hash before resending the identical chunk. Never change the destination or replacement hash automatically.",
         "probe_environment" => "Query the version jobs using the SAME probe_id and executable order. Repeating the identical probe request returns the original jobs; do not create replacement IDs automatically.",
         "begin_workspace_download" | "finish_workspace_download" => "Query get_workspace_download with the SAME workspace_id and transfer_id. A served final chunk is not proof of client receipt. Keep the original source and checksum.",

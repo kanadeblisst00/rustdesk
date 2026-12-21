@@ -1256,3 +1256,156 @@ fn capability_summary_keeps_peer_identity_and_omits_parameter_schemas() {
     assert!(report.to_string().len() < full.to_string().len() / 4);
     assert!(report["operation_names"].as_array().unwrap().contains(&json!("run_process")));
 }
+
+fn small_bundle() -> Value {
+    let (cmd, args) = if cfg!(windows) {
+        ("cmd.exe", json!(["/d", "/c", "copy /b input.txt ..\\artifacts\\out.txt"]))
+    } else {
+        ("/bin/sh", json!(["-c", "cp input.txt ../artifacts/out.txt"]))
+    };
+    json!({"session":"test","workspace_id":"quick","job_id":"one",
+        "files":[{"path":"source/input.txt","text":"hello"}],
+        "artifacts":["artifacts/out.txt"],"cleanup":true,"executable":cmd,"args":args})
+}
+
+#[test]
+fn bundle_reconnect_recovers_artifact_without_relaunching_or_repeating_cleanup() {
+    let temp = Temp::new();
+    let store = temp.store();
+    let mut args = small_bundle();
+    let pending = bundle::start(&store, &args, |_| Ok(())).unwrap();
+    assert!(bundle::finish(&store, &args, pending).get("bundle").is_none());
+    worker::run(&store.directory("one").unwrap()).unwrap();
+    args["session"] = json!("reconnected");
+    args["wait_ms"] = json!(0);
+    let status = bundle::start(&store, &args, |_| panic!()).unwrap();
+    let done = bundle::finish(&store, &args, status);
+    assert_eq!(done["bundle"]["artifacts"][0]["data_base64"], "aGVsbG8=", "{done}");
+    assert_eq!(done["bundle"]["cleanup"], "removed", "{done}");
+    let root = store.root.join(workspace::DIRECTORY).join("quick");
+    assert!(!root.exists());
+    std::fs::create_dir(&root).unwrap();
+    let retry = bundle::start(&store, &args, |_| panic!()).unwrap();
+    assert_eq!(bundle::finish(&store, &args, retry)["bundle"], done["bundle"]);
+    assert!(root.exists());
+    args["files"][0]["text"] = json!("different");
+    assert!(bundle::start(&store, &args, |_| panic!()).is_err());
+}
+
+#[test]
+fn bundle_preflight_rejects_aliases_bad_paths_and_existing_workspaces() {
+    let temp = Temp::new();
+    let store = temp.store();
+    let root = store.root.join(workspace::DIRECTORY).join("quick");
+    for path in ["source/../x", "source/aux.txt", "source/INPUT.TXT", "source/x:y"] {
+        let mut args = small_bundle();
+        args["files"].as_array_mut().unwrap().push(json!({"path":path,"text":"x"}));
+        assert!(bundle::start(&store, &args, |_| panic!()).is_err());
+        assert!(!root.exists());
+    }
+    let mut args = small_bundle();
+    args["files"][0]["text"] = json!("测".repeat(6000));
+    assert!(bundle::start(&store, &args, |_| panic!()).is_err());
+    assert!(!root.exists());
+    workspace::call(&store,"create_workspace",
+        &json!({"workspace_id":"quick","source_revision":"mine"}), |_| panic!()).unwrap();
+    assert!(bundle::start(&store, &small_bundle(), |_| panic!()).is_err());
+    assert!(root.exists());
+}
+
+#[test]
+fn bundle_retains_missing_extra_and_failed_outputs() {
+    for case in ["missing","extra","failure"] {
+        let temp = Temp::new();
+        let store = temp.store();
+        let mut args = small_bundle();
+        if case == "missing" {
+            args["artifacts"][0] = json!("artifacts/missing.txt");
+        } else if case == "failure" {
+            args["args"] = if cfg!(windows) { json!(["/d","/c","exit 7"]) } else { json!(["-c","exit 7"]) };
+        }
+        bundle::start(&store, &args, |_| Ok(())).unwrap();
+        let root = store.root.join(workspace::DIRECTORY).join("quick");
+        worker::run(&store.directory("one").unwrap()).unwrap();
+        if case == "extra" {
+            std::fs::write(root.join("reports/keep.txt"), b"mine").unwrap();
+        }
+        let done = bundle::finish(&store, &args, store.status("one").unwrap());
+        match case {
+            "extra" => {
+                assert_eq!(done["bundle"]["cleanup"], "not_confirmed", "{done}");
+                assert!(root.join("reports/keep.txt").exists());
+            }
+            "missing" => assert!(done["bundle_error"].is_string(), "{done}"),
+            _ => assert_eq!(done["exit_code"], 7, "{done}"),
+        }
+        assert!(root.join("source/input.txt").exists());
+    }
+}
+
+#[test]
+#[ignore = "opt-in timing comparison, starts real local child processes"]
+fn benchmark_workspace_bundle() {
+    use sha2::{Digest, Sha256};
+    let mut separate = Vec::new();
+    let mut bundled = Vec::new();
+    for round in 0..5 {
+        for fast in [round % 2 == 0, round % 2 != 0] {
+            let temp = Temp::new();
+            let store = temp.store();
+            let mut args = small_bundle();
+            args["wait_ms"] = json!(3000);
+            let start = std::time::Instant::now();
+            let ready = json!({"workspace_id":"quick","source_revision":"example"});
+            let invoke =
+                |name, params: &Value| workspace::call(&store, name, params, |_| Ok(())).unwrap();
+            if fast {
+                bundle::start(&store, &args, |_| Ok(())).unwrap();
+            } else {
+                invoke("create_workspace", &ready);
+                invoke(
+                    "write_workspace_file",
+                    &json!({
+                        "workspace_id":"quick","path":"source/input.txt","total_bytes":5,
+                        "sha256":format!("{:x}", Sha256::digest(b"hello")),
+                        "offset":0,"data_base64":"aGVsbG8="
+                    }),
+                );
+                invoke("seal_workspace", &ready);
+                let mut run = args.clone();
+                for key in ["files", "artifacts", "cleanup"] {
+                    run.as_object_mut().unwrap().remove(key);
+                }
+                run["cwd"] = json!("source");
+                invoke("run_workspace_process", &run);
+            }
+            worker::run(&store.directory("one").unwrap()).unwrap();
+            let job = wait::after_start(&store, store.status("one").unwrap(), 3000).unwrap();
+            assert_eq!(job["success"], true);
+            if fast {
+                let done = bundle::finish(&store, &args, job);
+                assert_eq!(done["bundle"]["cleanup"], "removed");
+                assert_eq!(done["bundle"]["artifacts"][0]["data_base64"], "aGVsbG8=");
+                bundled.push(start.elapsed().as_micros());
+            } else {
+                let manifest = invoke(
+                    "get_artifact_manifest",
+                    &json!({
+                        "workspace_id":"quick","job_id":"one","paths":["artifacts/out.txt"]
+                    }),
+                );
+                let page = invoke(
+                    "read_workspace_file",
+                    &json!({
+                        "workspace_id":"quick","path":"artifacts/out.txt","offset":0,"max_bytes":16384
+                    }),
+                );
+                assert_eq!(page["chunk_sha256"], manifest["files"][0]["sha256"]);
+                assert_eq!(page["data_base64"], "aGVsbG8=");
+                invoke("remove_workspace", &json!({"workspace_id":"quick"}));
+                separate.push(start.elapsed().as_micros());
+            }
+        }
+    }
+    println!("{}", json!({"separate_us":separate,"bundle_us":bundled}));
+}
