@@ -6,6 +6,7 @@ mod readiness;
 mod lifecycle;
 pub(crate) mod daemon;
 mod desktop;
+pub(crate) mod recording;
 #[cfg(feature = "mcp-local")]
 pub(crate) mod local;
 #[cfg(not(feature = "mcp-isolated"))]
@@ -261,6 +262,7 @@ impl Backend for DesktopBackend {
             return Ok(success(
                 json!({"transport":["streamable-http","stdio-proxy"],
                 "desktop":true,"terminal":true,"files":true,"headless":true,
+                "recording":{"supported":true,"session_kind":"desktop","scope":"connection","storage":"controller","audio":false,"requires_recording_permission":true,"file_verified":false},
                 "capability_scope":"controller; remote support must be queried with get_capabilities(session)",
                 "session_capability_negotiation":true,
                 "background_controller":daemon::active(),"headless_required":daemon::active(),

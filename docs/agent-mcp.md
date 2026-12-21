@@ -138,12 +138,13 @@ Windows 可将 `command` 改成 Python 可执行文件的绝对路径。stdout �
 
 ## 工具与工作流
 
-`tools/list` 返回 44 个工具的完整 JSON Schema，拒绝未知字段、越界坐标与不合法类型。同一连接中复用已获取的 schema，避免每一步重新探查。所有会话操作必须使用返回的 `session` UUID，不能把设备 ID 当会话 UUID，也不会根据当前焦点猜测目标。
+`tools/list` 返回当前构建提供的工具及完整 JSON Schema，拒绝未知字段、越界坐标与不合法类型。同一连接中复用已获取的 schema，避免每一步重新探查。所有会话操作必须使用返回的 `session` UUID，不能把设备 ID 当会话 UUID，也不会根据当前焦点猜测目标。
 
 | 类别 | 工具 |
 | --- | --- |
 | 能力与会话 | `get_capabilities`, `list_connections`, `connect_device`, `get_connection_info`, `disconnect_device`, `input_password`, `submit_2fa` |
 | 观察 | `list_displays`, `select_display`, `screenshot` |
+| 远程桌面录屏 | `start_recording`, `get_recording_status`, `stop_recording` |
 | Windows 窗口 | `list_windows`, `get_foreground_window`, `focus_window` |
 | UIA | `get_ui_tree`, `get_ui_state`, `find_ui_element`, `find_element`, `invoke_ui_element`, `set_ui_value`, `click_text`, `run_ui_steps` |
 | 输入 | `mouse_move`, `mouse_click`, `mouse_drag`, `mouse_scroll`, `keyboard_input`, `keyboard_hotkey`, `execute_actions` |
@@ -153,6 +154,16 @@ Windows 可将 `command` 改成 Python 可执行文件的绝对路径。stdout �
 | 事件 | `get_recent_events`, `wait_for_event` |
 
 同时提供 `rustdesk://sessions`、`rustdesk://capabilities` 两个只读资源，以及 `remote_operator` 提示模板。
+
+### 远程桌面录屏
+
+无参数的 `get_capabilities` 返回 `recording` 能力。用已认证的远程桌面会话调用以下工具，普通窗口和 `headless:true` 均可。三项工具都只接受 `{"session":"<UUID>"}`。终端、文件和本机桌面会话不支持录屏。
+
+1. 用 `get_recording_status` 查看 `video_ready`（已收到首帧）、`recording_permission`（远端录屏权限）和 `recording`（当前开关）。`get_connection_info` 也会返回 `permissions.recording`。只读模式可查询，不能启停。
+2. 取得录屏授权后调用 `start_recording`。启停最多等待 3 秒确认视频就绪和连接内的开关状态。开始时请求刷新视频以取得关键帧。远端撤销录屏权限会停止录屏。
+3. 完成后调用 `stop_recording`。重复启停返回 `changed:false`。同一连接的窗口、自动录屏和 MCP 共用开关，覆盖该连接正在接收的显示器。若开始时已在录屏，请勿擅自停止他人的录制。超时、断线或重连后先核对同一会话的状态。
+
+启停返回的 `save_directory` 是运行 MCP 的控制端配置的录像目录。RustDesk 按显示器和编码格式保存无音频的 WebM 或 MP4，可能生成多个分段。调用方不能指定写入路径。视频线程异步写入并收尾，未写入有效帧或不足 1 秒的片段可能被丢弃。`file_verified:false` 表示工具只确认录屏开关，交付前仍需在控制端核实文件。
 
 ### 连接、观察、操作、验证
 

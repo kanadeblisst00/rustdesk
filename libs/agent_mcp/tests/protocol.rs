@@ -68,6 +68,38 @@ fn request(method: &str, params: Value) -> Value {
 }
 
 #[test]
+fn recording_tools_require_an_explicit_session_and_controller_managed_output() {
+    let backend = Arc::new(Fake::default());
+    let server = Server::new(backend.clone());
+    let listed = server.dispatch(request("tools/list", json!({}))).unwrap();
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    for (name, read_only) in [
+        ("start_recording", false),
+        ("get_recording_status", true),
+        ("stop_recording", false),
+    ] {
+        let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+        assert_eq!(tool["annotations"]["readOnlyHint"], read_only);
+        let call = |args: Value| {
+            server
+                .dispatch(request("tools/call", json!({"name":name,"arguments":args})))
+                .unwrap()
+        };
+        for invalid in [
+            json!({}),
+            json!({"session":""}),
+            json!({"session":"s","display":0}),
+            json!({"session":"s","path":"untrusted.webm"}),
+        ] {
+            assert_eq!(call(invalid)["error"]["code"], -32602);
+        }
+        let result = call(json!({"session":"s"}));
+        assert_eq!(result["result"]["structuredContent"]["tool"], name);
+    }
+    assert_eq!(backend.calls.load(Ordering::Relaxed), 3);
+}
+
+#[test]
 fn negotiates_versions_and_preserves_ids() {
     let server = Server::new(Arc::new(Fake::default()));
     for version in rustdesk_agent_mcp::VERSIONS {
@@ -187,7 +219,7 @@ fn automation_tools_validate_targets_and_read_only_annotations() {
     }
     assert_eq!(backend.calls.load(Ordering::Relaxed), 0);
     let tools = catalog::tools();
-    assert_eq!(tools.len(), if cfg!(feature = "local") { 80 } else { 76 });
+    assert_eq!(tools.len(), if cfg!(feature = "local") { 83 } else { 79 });
     for tool in tools
         .iter()
         .filter(|t| rustdesk_agent_mcp::automation::is_tool(t["name"].as_str().unwrap()))

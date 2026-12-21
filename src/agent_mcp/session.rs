@@ -73,6 +73,9 @@ pub(super) fn info(id: SessionID, s: &FlutterSession) -> Value {
         "permissions":{"keyboard":*s.server_keyboard_enabled.read().unwrap(),
         "clipboard":*s.server_clipboard_enabled.read().unwrap(),"files":*s.server_file_transfer_enabled.read().unwrap(),
         "view_only":lc.view_only.v}});
+    if lc.conn_type == ConnType::DEFAULT_CONN {
+        details["permissions"]["recording"] = json!(connected && lc.record_permission);
+    }
     drop(lc);
     super::readiness::annotate(s, &mut details);
     details
@@ -246,6 +249,9 @@ pub(super) fn call(
 ) -> ToolResult {
     let cursor = state.events.cursor();
     match name {
+        "start_recording" => return recording::call(id, s, Some(true)),
+        "stop_recording" => return recording::call(id, s, Some(false)),
+        "get_recording_status" => return recording::call(id, s, None),
         "disconnect_device" => {
             // Notify the owning UI before session_close removes its event sink.
             s.push_event_to(

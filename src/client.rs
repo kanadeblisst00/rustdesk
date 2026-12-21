@@ -4783,6 +4783,8 @@ pub enum Data {
     AddJob((i32, JobType, String, String, i32, bool, bool)),
     ResumeJob((i32, bool)),
     RecordScreen(bool),
+    #[cfg(all(feature = "mcp", not(any(target_os = "android", target_os = "ios"))))]
+    AgentRecording(crate::agent_mcp::recording::Request),
     ElevateDirect,
     ElevateWithLogon(String, String),
     NewVoiceCall,

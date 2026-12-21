@@ -964,6 +964,10 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.handler.lc.write().unwrap().record_state = start;
                 self.update_record_state();
             }
+            #[cfg(all(feature = "mcp", not(any(target_os = "android", target_os = "ios"))))]
+            Data::AgentRecording(request) => {
+                request.apply(self.sender.clone(), self.first_frame, || self.update_record_state());
+            }
             Data::ElevateDirect => {
                 let mut request = ElevationRequest::new();
                 request.set_direct(true);
