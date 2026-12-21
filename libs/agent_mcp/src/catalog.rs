@@ -174,6 +174,8 @@ pub fn tools() -> Vec<Value> {
             vec![("actions",json!({"type":"array","minItems":1,"maxItems":20,"items":{"oneOf":variants}})),
                 ("expected_window",string()),("screenshot_after",boolean()),("settle_ms",integer(0,2000)),("display",integer(0,63)),("timeout_ms",integer(100,10000))],&["actions"])
     );
+    tools.push(tool("run_ui_steps", "Run up to 16 native Windows UIA steps in the verified foreground window. Use only previously observed targets. Require unique text (exact by default) or automation_id. click_text uses Invoke or Toggle only. wait_uia polls read-only. Stops on the first failure or window change, without rollback. Do not batch submission or replay uncertain actions. Total budget 6500 ms.",true,false,
+        vec![("steps",crate::automation::steps::schema()),("expected_window",string()),("screenshot_after",boolean()),("settle_ms",integer(0,2000)),("display",integer(0,63))], &["steps"]));
     let observation = || {
         vec![
             ("display", integer(0, 63)),
@@ -225,8 +227,9 @@ pub fn tools() -> Vec<Value> {
             Some("click_text" | "invoke_ui_element" | "set_ui_value")
         ) {
             let properties = &mut tool["inputSchema"]["properties"];
-            properties["return_uia"] = json!({"type":"string","enum":["full","none"],"default":"full","description":"Skip the post-action UIA query with none. Target validation remains mandatory."});
-            properties["return_screenshot"] = json!({"type":"string","enum":["full","none"],"default":"full","description":"Omit screenshot evidence with none. Never infer task success from an acknowledgement."});
+            properties["return_uia"] = json!({"type":"string","enum":["full","none","diff"],"default":"full","description":"Use diff for changed, added and missing controls since the pre-action observation. Previous IDs expire. Skip the post-action UIA query with none. Target validation remains mandatory."});
+            properties["return_screenshot"] = json!({"type":"string","enum":["full","none","crop"],"default":"full","description":"Crop to the target bounds observed before acting, padded by crop_padding pixels (default 32). Omit screenshot evidence with none. Never infer task success from an acknowledgement."});
+            properties["crop_padding"] = integer(0,512);
             properties["settle_ms"] = integer(0, 2000);
         }
     }

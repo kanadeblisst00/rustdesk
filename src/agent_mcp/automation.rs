@@ -3,6 +3,7 @@ use crate::{client::Data, flutter::FlutterSession};
 use rustdesk_agent_mcp::automation as model;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod evidence;
 pub(super) mod windows;
 
 struct Pending {
@@ -399,10 +400,10 @@ fn verify(
     state: &SessionState,
     display: usize,
     args: &Map<String, Value>,
-    baseline: (u64, Option<&Value>),
+    baseline: (u64, Option<&Value>, &Value),
     action: Result<Value, String>,
 ) -> Value {
-    let (generation, before) = baseline;
+    let (generation, before, bounds) = baseline;
     let (action, error) = match action {
         Ok(result) => (result, None),
         Err(error) => (Value::Null, Some(error)),
@@ -421,6 +422,9 @@ fn verify(
     }
     // Snapshot and UIA are independent observations; neither is proof of task completion.
     let shot = screenshot.then(|| {
+        if args.get("return_screenshot").and_then(Value::as_str) == Some("crop") {
+            return evidence::crop(id, s, state, display, bounds, args);
+        }
         fresh_shot(
             id,
             s,
@@ -432,7 +436,7 @@ fn verify(
     let scope = before
         .and_then(|v| v["scope"].as_str())
         .unwrap_or("foreground_window");
-    let uia = if include_uia {
+    let mut uia = if include_uia {
         tree(id, s, state, display, scope)
     } else {
         state.automation.snapshot.lock().unwrap().take();
@@ -442,6 +446,11 @@ fn verify(
     let changed = before
         .zip(after.as_ref())
         .map(|(before, after)| before != &after.raw);
+    if args.get("return_uia").and_then(Value::as_str) == Some("diff") {
+        if let Some((old, current)) = before.zip(after.as_ref()) {
+            uia = evidence::diff(old, &current.raw, uia);
+        }
+    }
     drop(after);
     let mut data = json!({"action":action,"action_error":error,"uia":uia,
         "verification":{"uia_changed":changed,"new_frame":matches!(shot, Some(Ok(_))),"task_success":null},
@@ -487,6 +496,31 @@ pub(super) fn call(
         .get("scope")
         .and_then(Value::as_str)
         .unwrap_or("foreground_window");
+    if name == "run_ui_steps" {
+        desktop::input_allowed(s)?;
+        let mut batch = json!({"steps":args.get("steps")});
+        if let Some(token) = args.get("expected_window").and_then(Value::as_str) {
+            batch["window"] = state.automation.windows.resolve(token)?;
+        }
+        model::steps::validate(&batch)?;
+        state.automation.snapshot.lock().unwrap().take();
+        let reply = request(
+            id,
+            s,
+            &state.automation,
+            generation,
+            "run_ui_steps",
+            Some(&batch),
+            None,
+        )?;
+        let failed = reply.get("failed_index").is_some();
+        let mut result = success(reply);
+        if failed {
+            result["isError"] = json!(true);
+        }
+        super::actions::attach_evidence(id, s, state, args, generation, &mut result);
+        return Ok(result);
+    }
     if matches!(name, "invoke_ui_element" | "set_ui_value") {
         desktop::input_allowed(s)?;
         let (element, before) =
@@ -513,7 +547,7 @@ pub(super) fn call(
             state,
             display,
             args,
-            (generation, Some(&before)),
+            (generation, Some(&before), &element["bounds"]),
             action,
         ));
     }
@@ -554,14 +588,18 @@ pub(super) fn call(
             if evidence(args, "return_uia") {
                 data["uia"] = uia;
             }
-            let mut result = if evidence(args, "return_screenshot") {
-                let shot = fresh_shot(id, s, state, display, timeout)?;
-                check(id, s, &state.automation, generation)?;
-                data["screen"] = shot["structuredContent"].clone();
-                with_image(data, &shot)
-            } else {
-                success(data)
-            };
+            let mut result =
+                if args.get("return_screenshot").and_then(Value::as_str) == Some("crop") {
+                    data["screenshot_error"] = json!("No unambiguous target for crop");
+                    success(data)
+                } else if evidence(args, "return_screenshot") {
+                    let shot = fresh_shot(id, s, state, display, timeout)?;
+                    check(id, s, &state.automation, generation)?;
+                    data["screen"] = shot["structuredContent"].clone();
+                    with_image(data, &shot)
+                } else {
+                    success(data)
+                };
             result["isError"] = json!(true);
             return Ok(result);
         }
@@ -573,6 +611,7 @@ pub(super) fn call(
         .unwrap()
         .as_ref()
         .map(|s| s.raw.clone());
+    let mut bounds = selected["bounds"].clone();
     let action = if selected["patterns"]
         .as_array()
         .is_some_and(|patterns| patterns.iter().any(|p| p == "Invoke" || p == "Toggle"))
@@ -628,7 +667,8 @@ pub(super) fn call(
             return Err("UIA target changed; find it again".into());
         }
         let current = selected.clone();
-        let b = &current["bounds"];
+        bounds = current["bounds"].clone();
+        let b = &bounds;
         let x = b["x"].as_f64().ok_or("Invalid target bounds")?
             + b["width"].as_f64().ok_or("Invalid target bounds")? / 2.0;
         let y = b["y"].as_f64().ok_or("Invalid target bounds")?
@@ -642,7 +682,7 @@ pub(super) fn call(
         state,
         display,
         args,
-        (generation, before.as_ref()),
+        (generation, before.as_ref(), &bounds),
         action,
     ))
 }

@@ -53,7 +53,7 @@ impl State {
         public
     }
 
-    fn resolve(&self, token: &str) -> Result<Value, String> {
+    pub(super) fn resolve(&self, token: &str) -> Result<Value, String> {
         self.entries
             .lock()
             .unwrap()

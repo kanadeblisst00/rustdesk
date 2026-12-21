@@ -414,6 +414,10 @@ fn send_reply(response: &Value, tx: &Option<crate::server::Sender>) {
 }
 
 pub(crate) fn worker_requested() -> bool {
+    #[cfg(windows)]
+    if crate::platform::agent_uia::worker_requested() {
+        return true;
+    }
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() != Some(std::ffi::OsStr::new("--mcp-process-worker")) {
         return false;

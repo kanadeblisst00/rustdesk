@@ -1,5 +1,7 @@
 use serde_json::{json, Map, Value};
 
+pub mod steps;
+
 pub const MAX_NODES: usize = 512;
 pub const WIRE_FIELD: u32 = 50001;
 pub const WIRE_VERSION: &str = "rustdesk-uia/1";
@@ -8,7 +10,7 @@ pub const MAX_WIRE_BYTES: usize = 1024 * 1024;
 pub fn is_tool(name: &str) -> bool {
     matches!(
         name,
-        "get_ui_tree"
+        "run_ui_steps" | "get_ui_tree"
             | "get_ui_state"
             | "find_ui_element"
             | "find_element"
@@ -90,6 +92,7 @@ pub fn validate_request(value: &Value) -> Result<(), String> {
     }
     match request.get("operation").and_then(Value::as_str) {
         Some("tree" | "taskbar_tree" | "capabilities" | "windows" | "foreground") => Ok(()),
+        Some("run_ui_steps") => steps::validate(&value["element"]),
         Some("focus_window") => validate_window(&request["element"]),
         Some("invoke" | "toggle" | "set_value") => {
             let element = request.get("element").ok_or("Missing UIA element")?;

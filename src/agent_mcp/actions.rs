@@ -191,13 +191,17 @@ mod tests {
                                 }
                                 "focus_window" => json!({"focused":true,"active_window":window}),
                                 "tree" => worker_tree.lock().unwrap().clone(),
+                                "run_ui_steps" => {
+                                    uia_tx.send(request.clone()).unwrap();
+                                    json!({"completed":[{"index":0,"matched":true}],"failed_index":1,"error":"disabled"})
+                                }
                                 "invoke" | "toggle" | "set_value" => {
                                     uia_tx.send(request.clone()).unwrap();
                                     json!({"acknowledged":true})
                                 }
                                 _ => panic!("Unexpected request"),
                             };
-                            let reply = wire::encode(&json!({"protocol":rustdesk_agent_mcp::automation::WIRE_VERSION,"id":request["id"],"error":result.get("error"),"result":result})).unwrap();
+                            let reply = wire::encode(&json!({"protocol":rustdesk_agent_mcp::automation::WIRE_VERSION,"id":request["id"],"error":result.get("error").filter(|_|request["operation"]=="tree"),"result":result})).unwrap();
                             assert!(automation::response("", &reply));
                         } else if message.misc().refresh_video() {
                             let mut frame = worker_state.frame.lock().unwrap();
@@ -518,6 +522,26 @@ mod tests {
         );
         assert!(observed_rx.try_recv().is_err());
 
+        let cropped =
+            json!({"text":"Save","return_uia":"diff","return_screenshot":"crop","crop_padding":2});
+        let after =
+            automation::call(id, &s, &state, "click_text", cropped.as_object().unwrap()).unwrap();
+        assert_eq!(after["structuredContent"]["uia"]["unchanged_count"], 1);
+        assert_eq!(after["structuredContent"]["screen"]["origin_x"], 8);
+        assert_eq!(after["structuredContent"]["screen"]["width"], 24);
+        assert_eq!(
+            uia_rx.recv_timeout(Duration::from_secs(1)).unwrap()["operation"],
+            "invoke"
+        );
+        let steps = json!({"session":id.to_string(),"steps":[{"name":"find_ui_element","text":"Save"},{"name":"click_text","text":"Save"}]});
+        let result = backend
+            .call("run_ui_steps", steps.as_object().unwrap())
+            .unwrap();
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["structuredContent"]["failed_index"], 1);
+        let request = uia_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(request["element"]["steps"], steps["steps"]);
+        assert!(uia_rx.try_recv().is_err());
         ui_tree.lock().unwrap()["elements"][0]["patterns"] = json!([]);
         let clicked =
             automation::call(id, &s, &state, "click_text", query.as_object().unwrap()).unwrap();

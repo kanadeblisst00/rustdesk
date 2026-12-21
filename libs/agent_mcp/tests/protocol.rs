@@ -152,6 +152,9 @@ fn automation_tools_validate_targets_and_read_only_annotations() {
     let backend = Arc::new(Fake::default());
     let server = Server::new(backend.clone());
     for (name, arguments) in [
+        ("run_ui_steps", json!({"session":"s","steps":[]})),
+        ("run_ui_steps", json!({"session":"s","steps":[{"name":"click_text","text":"Save","x":1}]})),
+        ("run_ui_steps", json!({"session":"s","steps":[{"name":"set_ui_value","automation_id":"field"}]})),
         ("click_text", json!({"session":"s","text":""})),
         (
             "click_text",
@@ -184,14 +187,14 @@ fn automation_tools_validate_targets_and_read_only_annotations() {
     }
     assert_eq!(backend.calls.load(Ordering::Relaxed), 0);
     let tools = catalog::tools();
-    assert_eq!(tools.len(), if cfg!(feature = "local") { 79 } else { 75 });
+    assert_eq!(tools.len(), if cfg!(feature = "local") { 80 } else { 76 });
     for tool in tools
         .iter()
         .filter(|t| rustdesk_agent_mcp::automation::is_tool(t["name"].as_str().unwrap()))
     {
         let write = matches!(
             tool["name"].as_str().unwrap(),
-            "click_text" | "invoke_ui_element" | "set_ui_value" | "focus_window"
+            "click_text" | "invoke_ui_element" | "set_ui_value" | "focus_window" | "run_ui_steps"
         );
         assert_eq!(tool["annotations"]["readOnlyHint"], !write);
         assert_eq!(tool["annotations"]["destructiveHint"], write);

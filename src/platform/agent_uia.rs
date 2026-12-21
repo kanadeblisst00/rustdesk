@@ -1,10 +1,36 @@
 use serde_json::Value;
 use std::{process::Command, sync::Mutex, time::Duration};
 
+#[path = "agent_uia/desktop.rs"]
+mod desktop;
+#[path = "agent_uia/native.rs"]
+mod native;
+#[path = "agent_uia/resident.rs"]
+mod resident;
+
+pub(crate) fn worker_requested() -> bool {
+    if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("--mcp-uia-worker")) {
+        return false;
+    }
+    if let Err(error) = resident::serve() {
+        hbb_common::log::error!("UIA worker: {error}");
+        std::process::exit(1);
+    }
+    true
+}
+
 static WORKER: Mutex<()> = Mutex::new(());
 
 pub(crate) fn request(request: &Value, active: impl Fn() -> bool) -> Result<Value, String> {
     let _worker = WORKER.try_lock().map_err(|_| "Remote UIA is busy")?;
+    if std::env::var_os("RUSTDESK_MCP_UIA_PROVIDER").as_deref()
+        != Some(std::ffi::OsStr::new("powershell"))
+    {
+        return resident::request(request, active);
+    }
+    if request["operation"] == "run_ui_steps" {
+        return Err("Semantic steps require the native UIA provider".into());
+    }
     let system_root = std::env::var_os("SystemRoot").ok_or("SystemRoot is unavailable")?;
     let powershell =
         std::path::Path::new(&system_root).join("System32/WindowsPowerShell/v1.0/powershell.exe");

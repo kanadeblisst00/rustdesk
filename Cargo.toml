@@ -26,7 +26,13 @@ use_samplerate = ["samplerate"]
 use_rubato = ["rubato"]
 use_dasp = ["dasp"]
 flutter = ["flutter_rust_bridge"]
-mcp = ["flutter", "dep:rustdesk-agent-mcp", "dep:roxmltree"]
+mcp = ["flutter", "dep:rustdesk-agent-mcp", "dep:roxmltree",
+    "windows/Win32_System_Ole",
+    "windows/Win32_System_RemoteDesktop",
+    "windows/Win32_System_StationsAndDesktops",
+    "windows/Win32_UI_Accessibility",
+    "windows/Win32_UI_HiDpi",
+]
 mcp-isolated = ["mcp"]
 mcp-local = ["mcp", "rustdesk-agent-mcp/local", "dep:x11rb"]
 default = ["use_dasp"]

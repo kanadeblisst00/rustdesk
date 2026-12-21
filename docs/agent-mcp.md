@@ -145,7 +145,7 @@ Windows 可将 `command` 改成 Python 可执行文件的绝对路径。stdout �
 | 能力与会话 | `get_capabilities`, `list_connections`, `connect_device`, `get_connection_info`, `disconnect_device`, `input_password`, `submit_2fa` |
 | 观察 | `list_displays`, `select_display`, `screenshot` |
 | Windows 窗口 | `list_windows`, `get_foreground_window`, `focus_window` |
-| UIA | `get_ui_tree`, `get_ui_state`, `find_ui_element`, `find_element`, `invoke_ui_element`, `set_ui_value`, `click_text` |
+| UIA | `get_ui_tree`, `get_ui_state`, `find_ui_element`, `find_element`, `invoke_ui_element`, `set_ui_value`, `click_text`, `run_ui_steps` |
 | 输入 | `mouse_move`, `mouse_click`, `mouse_drag`, `mouse_scroll`, `keyboard_input`, `keyboard_hotkey`, `execute_actions` |
 | 剪贴板 | `clipboard_get`, `clipboard_set` |
 | 终端 | `terminal_open`, `terminal_input`, `terminal_output`, `terminal_resize`, `terminal_close` |
@@ -205,7 +205,9 @@ Windows 组合热键显式按下修饰键和主键，先释放主键，再反向
 
 OCR 功能已移除：`get_screen_text`、`find_text` 和 `include_ocr` 参数不再接受，`get_capabilities` 不再返回 `ocr` / `ocr_details`，观察结果也不再包含 `ocr`。旧客户端需重新获取工具目录；改用 `find_ui_element` 查 UIA 标签，或读取截图。原有 OCR 环境变量不再读取，无需安装 Python 识别依赖或模型。
 
-被控端使用系统 Windows PowerShell 的 MTA 子进程调用 .NET UI Automation，不安装 Python，也不需要开启被控端的 HTTP MCP 监听。请求只在现有 RustDesk 加密连接认证和会话类型校验后处理，读取与写入均要求远端键鼠权限；锁屏、安全桌面和 Session 0 返回不可用。新工具不会绕过 UAC 或提升权限。Windows 10/11 的交互桌面是目标环境，当前 macOS 本地验证不能替代 Windows 实机验收。
+Windows 被控端首次请求时启动独立 Rust COM UIA 进程，串行处理请求，复用 MTA 上的自动化对象和属性缓存配置。每次观察都重新读取控件。空闲 120 秒后退出，超时或权限撤销时终止工作进程。为排查兼容性，可在被控进程启动前设置 `RUSTDESK_MCP_UIA_PROVIDER=powershell` 使用旧版单次调用。该模式不支持语义批处理。请求失败后不会切换提供程序重试。
+
+两端都需启用 `mcp`。被控端无需开启 HTTP 监听。读取和写入都要求已认证桌面会话及键鼠权限。锁屏、安全桌面和 Session 0 返回不可用，操作不会提升权限。
 
 常用调用：
 
@@ -217,7 +219,26 @@ OCR 功能已移除：`get_screen_text`、`find_text` 和 `include_ocr` 参数�
 
 `click_text`、`invoke_ui_element`、`set_ui_value` 可分别用 `return_uia:"none"` 和 `return_screenshot:"none"` 跳过操作后取树和附图，两项默认均为 `"full"`。可设 `settle_ms`（默认 0，最多 2000 毫秒）延后观察。关闭取树后旧快照失效。关闭附图仍保留坐标回退前的刷新和目标身份检查。跳过的观察不能证明操作成功。
 
-各工具的 `timeout_ms` 控制初次截图等待（默认 3000，最多 10000 毫秒）；动作前复查和动作后截图最多等 3000 毫秒。UIA 请求等待最多 10 秒，被控辅助进程最多 8 秒。仅非 Windows 平台或 UIA 查询无响应的结果缓存 30 秒，重连立即清除。单个窗口或控件的临时错误允许立即重新观察。脚本输入经 stdin 作为 JSON 传入，不能把远端文字当 PowerShell 代码执行；脚本没有动态命令执行接口。
+还可使用 `return_uia:"diff"`，按 UIA 运行时 ID 比较前后两次观察，返回 `added`、`changed`、`removed` 和 `unchanged_count`。任一观察截断或有不可读节点时，缺失项放进 `not_observed`。旧令牌随重新观察失效。要操作未变化的节点，先重新查找。没有可用基线时可能返回完整观察。`return_screenshot:"crop"` 从刷新后的帧截取动作前目标所在区域，向四周扩展 `crop_padding` 像素（默认 32，范围 0–512）并裁至显示器内。窗口移动后要另行观察。没有唯一目标时不回退到整屏截图。
+
+`run_ui_steps` 将 1–16 个步骤通过一次 UIA 请求发到对端。建议用 `expected_window` 传入最近观察的窗口令牌。被控端在开始时固定前台窗口身份，每步重新查找唯一可见控件。选择器至少提供一个 `text` 或 `automation_id`，可另加 `control_type`。名称默认精确匹配、忽略大小写。以下示例只操作测试窗体。
+
+```json
+{
+  "session": "<desktop-session>",
+  "steps": [
+    {"name": "find_ui_element", "automation_id": "uia_edit"},
+    {"name": "set_ui_value", "automation_id": "uia_edit", "value": "trial"},
+    {"name": "assert_ui", "automation_id": "uia_edit", "expected_value": "trial"},
+    {"name": "click_text", "text": "Click me"},
+    {"name": "wait_uia", "text": "Saved trial", "timeout_ms": 1500}
+  ]
+}
+```
+
+点击仅用 Invoke 或 Toggle，不进行坐标回退。`assert_ui` 和 `wait_uia` 可检查 `expected_value`、`expected_enabled` 和 `expected_toggle_state`。仅等待步骤轮询，单步最长 5 秒，整批预算 6.5 秒。前台改变、树不完整、选择歧义或遇到密码控件均停止。检查 `completed`、从 0 起算的 `failed_index`、`error` 和 `outcome_unknown`。已执行的步骤不回滚。超时或失联后重新观察，禁止自动重放。跨窗口、提交和不可逆操作应单独核实。`screenshot_after:true` 可额外取一次新截图。
+
+各工具的 `timeout_ms` 控制初次截图等待（默认 3000，最多 10000 毫秒）；动作前复查和动作后截图最多等 3000 毫秒。UIA 请求等待最多 10 秒，被控辅助进程最多 8 秒。仅非 Windows 平台或 UIA 查询无响应的结果缓存 30 秒，重连立即清除。单个窗口或控件的临时错误允许立即重新观察。兼容模式只通过标准输入接收 JSON 数据，脚本内容固定。
 
 线协议使用 `Message` 的私有 protobuf length-delimited 字段 **50001**，内含版本标识 `rustdesk-uia/1`、随机请求 ID、固定操作及 JSON 数据，最大 1 MiB。旧版忽略此未知字段后，控制端报告 UIA 不可用，需通过截图观察；没有修改 `hbb_common` 子模块或复用聊天、剪贴板、终端通道。该字段属于本 fork 的扩展，合并其他 fork 协议前需检查字段冲突。
 

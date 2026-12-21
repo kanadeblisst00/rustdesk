@@ -70,7 +70,17 @@ mod setup;
 #[path = "../../../src/agent_mcp/process/tests.rs"]
 mod tests;
 
+#[cfg(windows)]
+#[path = "../../../src/platform/agent_uia.rs"]
+mod agent_uia;
+#[cfg(windows)]
+mod fixture;
+
 fn main() {
+    #[cfg(windows)]
+    if agent_uia::worker_requested() || fixture::benchmark_requested() {
+        return;
+    }
     let mut args = std::env::args_os().skip(1);
     let operation = args.next();
     if operation.as_deref() == Some(std::ffi::OsStr::new("--mcp-reconcile-job")) {
