@@ -2046,6 +2046,8 @@ impl Connection {
         }
 
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        platform_additions.insert("os_login".into(), serde_json::Value::Bool(true));
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         if !platform_additions.is_empty() {
             pi.platform_additions = serde_json::to_string(&platform_additions).unwrap_or("".into());
         }
@@ -2487,6 +2489,43 @@ impl Connection {
         // to-do: if is the legacy mode, and the key is function key "LockScreen".
         // Switch to the primary display.
         self.tx_input.send(MessageInput::Key((msg, press))).ok();
+    }
+
+    // Auto Login: the password and Return the client would otherwise type itself, typed only if a
+    // check right before finds the logon or lock screen.
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    async fn type_auto_login_password(&self, password: String) {
+        // A peer can send this at any rate, hence the throttled logs.
+        let at_logon_screen = tokio::task::spawn_blocking(crate::platform::is_logon_screen)
+            .await
+            .unwrap_or_else(|e| {
+                hbb_common::throttled_log!(
+                    Duration::from_secs(60),
+                    error,
+                    "Failed to check the logon screen: {}",
+                    e
+                );
+                false
+            });
+        if !at_logon_screen {
+            hbb_common::throttled_log!(
+                Duration::from_secs(60),
+                info,
+                "Auto login dropped, not at the logon or lock screen"
+            );
+            return;
+        }
+        let mut key_event = KeyEvent::new();
+        key_event.mode = KeyboardMode::Legacy.into();
+        key_event.press = true;
+        key_event.set_seq(password);
+        self.input_key(key_event, false);
+        let mut key_event = KeyEvent::new();
+        key_event.mode = KeyboardMode::Legacy.into();
+        key_event.set_control_key(ControlKey::Return);
+        CLICK_TIME.store(get_time(), Ordering::SeqCst);
+        MOUSE_MOVE_TIME.store(get_time(), Ordering::SeqCst);
+        self.input_key(key_event, true);
     }
 
     fn verify_h1(&self, h1: &[u8]) -> bool {
@@ -3399,6 +3438,13 @@ impl Connection {
                         } else {
                             self.input_key(me, false);
                         }
+                    }
+                    self.update_auto_disconnect_timer();
+                }
+                #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+                Some(message::Union::OsLogin(login)) => {
+                    if self.peer_keyboard_enabled() && !login.password.is_empty() {
+                        self.type_auto_login_password(login.password).await;
                     }
                     self.update_auto_disconnect_timer();
                 }
@@ -6203,6 +6249,7 @@ impl Connection {
             Some(message::Union::TerminalAction(_)) => "terminal_action",
             Some(message::Union::TerminalResponse(_)) => "terminal_response",
             Some(message::Union::PortForwardChannel(_)) => "port_forward_channel",
+            Some(message::Union::OsLogin(_)) => "os_login",
             Some(message::Union::Misc(misc)) => Self::misc_message_family(misc),
             Some(_) => "message.other",
             None => "empty",
@@ -7691,6 +7738,7 @@ mod test {
             (
                 AuthConnType::FileTransfer,
                 vec![
+                    (msg(|m| m.set_os_login(OSLogin::new())), Some("os_login")),
                     (msg(|m| m.set_file_action(FileAction::new())), None),
                     (msg(|m| m.set_file_response(FileResponse::new())), None),
                     (msg(|m| m.set_login_request(LoginRequest::new())), None),
@@ -7737,6 +7785,7 @@ mod test {
             (
                 AuthConnType::Terminal,
                 vec![
+                    (msg(|m| m.set_os_login(OSLogin::new())), Some("os_login")),
                     (msg(|m| m.set_terminal_action(TerminalAction::new())), None),
                     (
                         option_msg(|o| o.terminal_persistent = BoolOption::Yes.into()),
@@ -7802,6 +7851,7 @@ mod test {
             (
                 AuthConnType::ViewCamera,
                 vec![
+                    (msg(|m| m.set_os_login(OSLogin::new())), Some("os_login")),
                     (
                         misc_msg(|m| m.set_switch_display(SwitchDisplay::new())),
                         None,
@@ -7870,6 +7920,7 @@ mod test {
             (
                 AuthConnType::PortForward,
                 vec![
+                    (msg(|m| m.set_os_login(OSLogin::new())), Some("os_login")),
                     (msg(|m| m.set_test_delay(TestDelay::new())), None),
                     (misc_msg(|m| m.set_close_reason("closed".to_owned())), None),
                     (

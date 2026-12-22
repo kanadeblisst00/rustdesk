@@ -4281,6 +4281,75 @@ fn _input_os_password(p: String, activate: bool, interface: impl Interface) {
     interface.send(Data::Message(msg_out));
 }
 
+/// Auto Login. A peer that can check for its logon or lock screen gets the password and types it
+/// itself, only if it is there right then. Keys typed from here land in whatever has focus if the
+/// screen is not locked by the time they arrive.
+pub fn auto_login(p: String, pi: &PeerInfo, interface: impl Interface) {
+    if !is_peer_handling_os_login(pi) {
+        log::info!("Skipping automatic login: the peer cannot verify its lock screen");
+        return;
+    }
+    std::thread::spawn(move || {
+        activate_os(&interface, true);
+        std::thread::sleep(Duration::from_millis(1200));
+        let mut msg_out = Message::new();
+        msg_out.set_os_login(OSLogin {
+            password: p,
+            ..Default::default()
+        });
+        interface.send(Data::Message(msg_out));
+    });
+}
+
+/// Windows and macOS peers from the 1.5.1 release, and Linux peers from 1.5.6, handle `os_login`.
+fn is_peer_handling_os_login(pi: &PeerInfo) -> bool {
+    // This fork backports the check without changing its advertised version.
+    if serde_json::from_str::<serde_json::Value>(&pi.platform_additions)
+        .ok()
+        .and_then(|v| v["os_login"].as_bool())
+        == Some(true)
+    {
+        return true;
+    }
+    if pi.platform == crate::common::PLATFORM_LINUX {
+        return hbb_common::get_version_number(&pi.version)
+            >= hbb_common::get_version_number("1.5.6");
+    }
+    (pi.platform == crate::common::PLATFORM_WINDOWS || pi.platform == crate::common::PLATFORM_MACOS)
+        && hbb_common::get_version_number(&pi.version) >= hbb_common::get_version_number("1.5.1")
+}
+
+#[cfg(test)]
+mod os_login_tests {
+    use super::*;
+
+    #[test]
+    fn backports_advertise_the_screen_check_without_a_version_bump() {
+        for platform in [crate::common::PLATFORM_WINDOWS, crate::common::PLATFORM_MACOS] {
+            let mut pi = PeerInfo::new();
+            pi.platform = platform.to_owned();
+            pi.version = "1.5.0".to_owned();
+            assert!(!is_peer_handling_os_login(&pi));
+            pi.platform_additions = r#"{"os_login":true}"#.to_owned();
+            assert!(is_peer_handling_os_login(&pi));
+            pi.platform_additions.clear();
+            pi.version = "1.5.1".to_owned();
+            assert!(is_peer_handling_os_login(&pi));
+        }
+    }
+
+    #[test]
+    fn linux_peers_from_1_5_6_check_the_lock_screen_themselves() {
+        let peer = |version: &str| PeerInfo {
+            platform: crate::common::PLATFORM_LINUX.to_owned(),
+            version: version.to_owned(),
+            ..Default::default()
+        };
+        assert!(is_peer_handling_os_login(&peer("1.5.6")));
+        assert!(!is_peer_handling_os_login(&peer("1.5.5")));
+    }
+}
+
 #[derive(Copy, Clone)]
 struct LoginErrorMsgBox {
     msgtype: &'static str,
