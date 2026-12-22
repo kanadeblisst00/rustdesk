@@ -37,6 +37,8 @@ class TerminalUiTest(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory(prefix='rustdesk-terminal-ui-') as directory:
             path = Path(directory)
+            # Cargo permits a yanked version only when it is already locked.
+            (path / 'Cargo.lock').write_text(lockfile)
             (path / 'Cargo.toml').write_text('''[package]
 name = "rustdesk-terminal-ui-check"
 version = "0.1.0"
