@@ -787,5 +787,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("agent-mcp-local-tip", ""),
         ("Connecting to local service...", ""),
         ("Local service unavailable", ""),
+        ("Remote terminal access requires an active desktop session", "O acesso remoto ao terminal requer uma sessão ativa do ambiente de trabalho"),
     ].iter().cloned().collect();
 }

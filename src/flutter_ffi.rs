@@ -2090,6 +2090,11 @@ pub fn session_on_waiting_for_image_dialog_show(session_id: SessionID) {
 
 pub fn session_toggle_virtual_display(session_id: SessionID, index: i32, on: bool) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        if session.lc.read().unwrap().view_only.v
+            || !*session.server_keyboard_enabled.read().unwrap()
+        {
+            return;
+        }
         session.toggle_virtual_display(index, on);
         flutter::session_update_virtual_display(&session, index, on);
     }
@@ -3020,5 +3025,21 @@ pub mod server_side {
         _class: JClass,
     ) -> jboolean {
         jboolean::from(crate::server::is_clipboard_service_ok())
+    }
+
+    /// Keeps `enable-keyboard` in step with InputService when the Flutter UI is not running.
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_ffi_FFI_setInputServiceOpen(
+        _env: JNIEnv,
+        _class: JClass,
+        open: jboolean,
+    ) {
+        // Config must not load before startServer sets APP_DIR; MainService syncs again after it.
+        if config::APP_DIR.read().unwrap().is_empty() {
+            return;
+        }
+        let key = config::keys::OPTION_ENABLE_KEYBOARD;
+        let value = if open == 0 { "N" } else { "Y" };
+        super::main_set_option(key.to_owned(), value.to_owned());
     }
 }

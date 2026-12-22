@@ -136,6 +136,9 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     pub async fn io_loop(&mut self, key: &str, token: &str, round: u32) {
+        // A reconnect reuses the session, and desktop hosts announce keyboard permission only
+        // when it is off: a revoke from the previous connection must not outlive it.
+        *self.handler.server_keyboard_enabled.write().unwrap() = true;
         #[cfg(target_os = "windows")]
         let _file_clip_context_holder = {
             // `is_port_forward()` will not reach here, but we still check it for clarity.
@@ -1128,6 +1131,11 @@ impl<T: InvokeUiSession> Remote<T> {
             return;
         }
         let lc = self.handler.lc.read().unwrap();
+        // The host refuses virtual displays without keyboard permission; the saved ones stay for a
+        // later connection that has it.
+        if lc.view_only.v || !*self.handler.server_keyboard_enabled.read().unwrap() {
+            return;
+        }
         let displays = lc.get_option("virtual-display");
         for d in displays.split(',') {
             if let Ok(index) = d.parse::<i32>() {
@@ -1483,7 +1491,9 @@ impl<T: InvokeUiSession> Remote<T> {
                 Some(message::Union::Clipboard(cb)) => {
                     let clipboard_allowed = {
                         let lc = self.handler.lc.read().unwrap();
-                        !lc.disable_clipboard.v && !lc.view_only.v
+                        !lc.disable_clipboard.v
+                            && !lc.view_only.v
+                            && lc.conn_type == ConnType::DEFAULT_CONN
                     };
                     if clipboard_allowed {
                         #[cfg(all(feature = "mcp", not(any(target_os = "android", target_os = "ios"))))]
@@ -1520,7 +1530,9 @@ impl<T: InvokeUiSession> Remote<T> {
                 Some(message::Union::MultiClipboards(_mcb)) => {
                     let clipboard_allowed = {
                         let lc = self.handler.lc.read().unwrap();
-                        !lc.disable_clipboard.v && !lc.view_only.v
+                        !lc.disable_clipboard.v
+                            && !lc.view_only.v
+                            && lc.conn_type == ConnType::DEFAULT_CONN
                     };
                     if clipboard_allowed {
                         #[cfg(all(feature = "mcp", not(any(target_os = "android", target_os = "ios"))))]
@@ -2378,6 +2390,22 @@ impl<T: InvokeUiSession> Remote<T> {
         clip: hbb_common::message_proto::Cliprdr,
         _peer: &mut Stream,
     ) {
+        // File reads require a remote desktop session, file copy-paste enabled locally, file
+        // transfer allowed by the peer, and View Only off. Flutter on Linux and macOS also
+        // requires keyboard permission to announce the file list.
+        if self.handler.lc.read().unwrap().conn_type != ConnType::DEFAULT_CONN
+            || (crate::clipboard_file::is_file_data_request(&clip) && {
+                let (view_only, file_copy_paste) = {
+                    let lc = self.handler.lc.read().unwrap();
+                    (lc.view_only.v, lc.enable_file_copy_paste.v)
+                };
+                view_only
+                    || !(file_copy_paste
+                        && *self.handler.server_file_transfer_enabled.read().unwrap())
+            })
+        {
+            return;
+        }
         log::debug!("handling cliprdr msg from server peer");
         #[cfg(feature = "flutter")]
         if let Some(hbb_common::message_proto::cliprdr::Union::FormatList(_)) = &clip.union {

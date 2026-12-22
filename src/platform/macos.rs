@@ -719,7 +719,7 @@ mod console_user;
 #[path = "macos_login_session.rs"]
 mod login_session;
 
-fn active_console_uid_for_server_gate() -> Option<u32> {
+pub(crate) fn active_console_uid_for_server_gate() -> Option<u32> {
     if let Ok((_, uid)) = console_user::get_active_user() {
         return Some(uid);
     }
