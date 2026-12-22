@@ -527,6 +527,7 @@ pub mod server {
             log::info!("thread joined");
         }
         FORCE_EXIT_ARMED.store(false, Ordering::SeqCst);
+        crate::input_service::fix_key_down_timeout_at_exit();
 
         crate::input_service::try_stop_record_cursor_pos();
         if let Some(handle) = record_pos_handle {
@@ -813,6 +814,9 @@ pub mod server {
                                         if let Ok(evt) = KeyEvent::parse_from_bytes(&v) {
                                             crate::input_service::handle_key_(&evt);
                                         }
+                                    }
+                                    ReleaseKeys(force) => {
+                                        crate::input_service::fix_key_down_timeout(force);
                                     }
                                     _ => {}
                                 },
@@ -1561,6 +1565,14 @@ pub mod client {
 
     pub fn running() -> bool {
         RUNNING.lock().unwrap().clone()
+    }
+
+    pub fn release_keys(force: bool) {
+        if running() {
+            allow_err!(ipc_send(Data::DataPortableService(
+                DataPortableService::ReleaseKeys(force)
+            )));
+        }
     }
 }
 

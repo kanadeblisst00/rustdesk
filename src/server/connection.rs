@@ -244,6 +244,22 @@ struct InputMouse {
     show_cursor: bool,
 }
 
+// The native key table is shared. A viewer, a completed tap, or an earlier
+// permission revocation must not trigger a global release on disconnect.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn track_held_key(held: &mut HashSet<(bool, u32)>, msg: &KeyEvent, press: bool) {
+    let id = match msg.union {
+        Some(key_event::Union::ControlKey(key)) => (true, key.value() as u32),
+        Some(key_event::Union::Chr(code)) => (false, code),
+        _ => return,
+    };
+    if press || !msg.down {
+        held.remove(&id);
+    } else if held.len() < 512 {
+        held.insert(id);
+    }
+}
+
 enum MessageInput {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Mouse(InputMouse),
@@ -251,6 +267,8 @@ enum MessageInput {
     Key((KeyEvent, bool)),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Pointer((PointerDeviceEvent, i32)),
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    ReleaseKeys,
     BlockOn,
     BlockOff,
 }
@@ -798,6 +816,10 @@ impl Connection {
                             }
                             if &name == "keyboard" {
                                 conn.keyboard = enabled;
+                                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                                if !enabled && conn.authorized {
+                                    allow_err!(conn.tx_input.send(MessageInput::ReleaseKeys));
+                                }
                                 #[cfg(all(feature = "mcp", not(any(target_os = "android", target_os = "ios"))))]
                                 conn.agent_uia.cancel_if(!conn.peer_keyboard_enabled());
                                 conn.send_permission(Permission::Keyboard, enabled).await;
@@ -1249,6 +1271,7 @@ impl Connection {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn handle_input(receiver: std_mpsc::Receiver<MessageInput>, tx: Sender) {
         let mut block_input_mode = false;
+        let mut held_keys = HashSet::new();
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             rdev::set_mouse_extra_info(enigo::ENIGO_INPUT_EXTRA_VALUE);
@@ -1270,6 +1293,7 @@ impl Connection {
                         );
                     }
                     MessageInput::Key((mut msg, press)) => {
+                        track_held_key(&mut held_keys, &msg, press);
                         // Set the press state to false, use `down` only in `handle_key()`.
                         msg.press = false;
                         if press {
@@ -1283,6 +1307,12 @@ impl Connection {
                     }
                     MessageInput::Pointer((msg, id)) => {
                         handle_pointer(&msg, id);
+                    }
+                    MessageInput::ReleaseKeys => {
+                        if !held_keys.is_empty() {
+                            held_keys.clear();
+                            release_pressed_keys();
+                        }
                     }
                     MessageInput::BlockOn => {
                         let (ok, msg) = crate::platform::block_input(true);
@@ -1318,6 +1348,9 @@ impl Connection {
                     }
                 }
             }
+        }
+        if !held_keys.is_empty() {
+            release_pressed_keys();
         }
         #[cfg(target_os = "linux")]
         clear_remapped_keycode();
@@ -7185,6 +7218,23 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 mod test {
     #[allow(unused)]
     use super::*;
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn test_release_only_after_unmatched_key_down() {
+        let mut held = HashSet::new();
+        let mut msg = KeyEvent::new();
+        msg.set_chr(42);
+        msg.down = true;
+        track_held_key(&mut held, &msg, true);
+        assert!(held.is_empty());
+        track_held_key(&mut held, &msg, false);
+        track_held_key(&mut held, &msg, false);
+        assert_eq!(held.len(), 1);
+        msg.down = false;
+        track_held_key(&mut held, &msg, false);
+        assert!(held.is_empty());
+    }
 
     // Tests share the admission registry, including while a loopback handshake is pending.
     static UNAUTHORIZED_TESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
