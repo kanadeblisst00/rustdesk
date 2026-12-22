@@ -252,6 +252,24 @@ struct InputMouse {
     show_cursor: bool,
 }
 
+// Native cleanup releases every key. Defer it until other connections have
+// finished their chords, including both halves of a synthetic tap.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[derive(Default)]
+struct KeyboardActivity {
+    active: usize,
+    pending_release: bool,
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl KeyboardActivity {
+    fn finish(&mut self, interrupted: bool) -> bool {
+        self.active -= 1;
+        self.pending_release |= interrupted;
+        self.active == 0 && std::mem::take(&mut self.pending_release)
+    }
+}
+
 // The native key table is shared. A viewer, a completed tap, or an earlier
 // permission revocation must not trigger a global release on disconnect.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1278,6 +1296,16 @@ impl Connection {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn handle_input(receiver: std_mpsc::Receiver<MessageInput>, tx: Sender) {
+        static KEYBOARD: Mutex<KeyboardActivity> = Mutex::new(KeyboardActivity {
+            active: 0,
+            pending_release: false,
+        });
+        let finish_keys = |interrupted| {
+            let mut keyboard = KEYBOARD.lock().unwrap();
+            if keyboard.finish(interrupted) {
+                release_pressed_keys();
+            }
+        };
         let mut block_input_mode = false;
         let mut held_keys = HashSet::new();
         #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -1301,6 +1329,9 @@ impl Connection {
                         );
                     }
                     MessageInput::Key((mut msg, press)) => {
+                        if held_keys.is_empty() {
+                            KEYBOARD.lock().unwrap().active += 1;
+                        }
                         track_held_key(&mut held_keys, &msg, press);
                         // Set the press state to false, use `down` only in `handle_key()`.
                         msg.press = false;
@@ -1312,6 +1343,9 @@ impl Connection {
                             msg.down = false;
                             handle_key(&msg);
                         }
+                        if held_keys.is_empty() {
+                            finish_keys(false);
+                        }
                     }
                     MessageInput::Pointer((msg, id)) => {
                         handle_pointer(&msg, id);
@@ -1319,7 +1353,7 @@ impl Connection {
                     MessageInput::ReleaseKeys => {
                         if !held_keys.is_empty() {
                             held_keys.clear();
-                            release_pressed_keys();
+                            finish_keys(true);
                         }
                     }
                     MessageInput::BlockOn => {
@@ -1358,7 +1392,7 @@ impl Connection {
             }
         }
         if !held_keys.is_empty() {
-            release_pressed_keys();
+            finish_keys(true);
         }
         #[cfg(target_os = "linux")]
         clear_remapped_keycode();
@@ -7293,6 +7327,30 @@ mod test {
         msg.down = false;
         track_held_key(&mut held, &msg, false);
         assert!(held.is_empty());
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn test_disconnect_defers_cleanup_until_another_chord_finishes() {
+        let mut keyboard = KeyboardActivity::default();
+        keyboard.active += 2;
+        assert!(!keyboard.finish(true));
+        keyboard.active += 1;
+        assert!(!keyboard.finish(false));
+        assert!(keyboard.finish(false));
+        keyboard.active += 1;
+        assert!(!keyboard.finish(false));
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn test_overlapping_revocations_release_once_when_idle() {
+        let mut keyboard = KeyboardActivity::default();
+        keyboard.active += 2;
+        assert!(!keyboard.finish(true));
+        assert!(keyboard.finish(true));
+        keyboard.active += 1;
+        assert!(keyboard.finish(true));
     }
 
     // Tests share the admission registry, including while a loopback handshake is pending.
