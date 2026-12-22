@@ -58,6 +58,52 @@ use std::{
     },
 };
 
+// A host can omit enabled permissions. Keep defaults private to this connection
+// until login succeeds, even when the previous I/O loop has not exited yet.
+struct RoundPermissions {
+    round: u32,
+    keyboard: bool,
+    clipboard: bool,
+    file: bool,
+}
+
+impl RoundPermissions {
+    fn new(round: u32) -> Self {
+        Self {
+            round,
+            keyboard: true,
+            clipboard: true,
+            file: true,
+        }
+    }
+
+    fn publish<T: InvokeUiSession>(&self, session: &Session<T>, logged_in: bool) -> bool {
+        let state = session.connection_round_state.lock().unwrap();
+        if state.is_round_gt(self.round) {
+            return false;
+        }
+        *session.server_keyboard_enabled.write().unwrap() = logged_in && self.keyboard;
+        *session.server_clipboard_enabled.write().unwrap() = logged_in && self.clipboard;
+        *session.server_file_transfer_enabled.write().unwrap() = logged_in && self.file;
+        true
+    }
+
+    fn update<T: InvokeUiSession>(
+        &mut self,
+        session: &Session<T>,
+        logged_in: bool,
+        p: &PermissionInfo,
+    ) -> bool {
+        match p.permission.enum_value() {
+            Ok(Permission::Keyboard) => self.keyboard = p.enabled,
+            Ok(Permission::Clipboard) => self.clipboard = p.enabled,
+            Ok(Permission::File) => self.file = p.enabled,
+            _ => return true,
+        }
+        self.publish(session, logged_in)
+    }
+}
+
 pub struct Remote<T: InvokeUiSession> {
     handler: Session<T>,
     audio_sender: MediaSender,
@@ -136,9 +182,10 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     pub async fn io_loop(&mut self, key: &str, token: &str, round: u32) {
-        // A reconnect reuses the session, and desktop hosts announce keyboard permission only
-        // when it is off: a revoke from the previous connection must not outlive it.
-        *self.handler.server_keyboard_enabled.write().unwrap() = true;
+        let mut permissions = RoundPermissions::new(round);
+        if !permissions.publish(&self.handler, false) {
+            return;
+        }
         #[cfg(target_os = "windows")]
         let _file_clip_context_holder = {
             // `is_port_forward()` will not reach here, but we still check it for clarity.
@@ -264,7 +311,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                             self.handler.update_received(true);
                                         }
                                         self.data_count.fetch_add(bytes.len(), Ordering::Relaxed);
-                                        if !self.handle_msg_from_peer(bytes, &mut peer).await {
+                                        if !self.handle_msg_from_peer(bytes, &mut peer, &mut permissions).await {
                                             break
                                         }
                                     }
@@ -1339,7 +1386,12 @@ impl<T: InvokeUiSession> Remote<T> {
         return false;
     }
 
-    async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream) -> bool {
+    async fn handle_msg_from_peer(
+        &mut self,
+        data: &[u8],
+        peer: &mut Stream,
+        permissions: &mut RoundPermissions,
+    ) -> bool {
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
             #[cfg(all(feature = "mcp", not(any(target_os = "android", target_os = "ios"))))]
             if crate::agent_mcp::readiness_response(&self.handler.get_id(),self.handler.is_file_transfer(),&msg_in) { return true; }
@@ -1418,6 +1470,9 @@ impl<T: InvokeUiSession> Remote<T> {
                                 self.handler.lc.write().unwrap().handle_peer_info(&pi);
                                 return false;
                             }
+                        }
+                        if !permissions.publish(&self.handler, true) {
+                            return false;
                         }
                         self.handler.handle_peer_info(pi);
                         #[cfg(all(target_os = "windows", not(feature = "flutter")))]
@@ -1852,11 +1907,13 @@ impl<T: InvokeUiSession> Remote<T> {
                         self.handler.new_message(c.text);
                     }
                     Some(misc::Union::PermissionInfo(p)) => {
+                        if !permissions.update(&self.handler, self.is_connected, &p) {
+                            return false;
+                        }
                         log::info!("Change permission {:?} -> {}", p.permission, p.enabled);
                         // https://github.com/rustdesk/rustdesk/issues/3703#issuecomment-1474734754
                         match p.permission.enum_value() {
                             Ok(Permission::Keyboard) => {
-                                *self.handler.server_keyboard_enabled.write().unwrap() = p.enabled;
                                 #[cfg(feature = "flutter")]
                                 #[cfg(not(target_os = "ios"))]
                                 crate::flutter::update_text_clipboard_required();
@@ -1865,7 +1922,6 @@ impl<T: InvokeUiSession> Remote<T> {
                                 self.handler.set_permission("keyboard", p.enabled);
                             }
                             Ok(Permission::Clipboard) => {
-                                *self.handler.server_clipboard_enabled.write().unwrap() = p.enabled;
                                 #[cfg(feature = "flutter")]
                                 #[cfg(not(target_os = "ios"))]
                                 crate::flutter::update_text_clipboard_required();
@@ -1875,8 +1931,6 @@ impl<T: InvokeUiSession> Remote<T> {
                                 self.handler.set_permission("audio", p.enabled);
                             }
                             Ok(Permission::File) => {
-                                *self.handler.server_file_transfer_enabled.write().unwrap() =
-                                    p.enabled;
                                 if !p.enabled && self.handler.is_file_transfer() {
                                     return true;
                                 }
@@ -2603,5 +2657,63 @@ impl Drop for VideoThread {
     fn drop(&mut self) {
         // since channels are buffered, messages sent before the disconnect will still be properly received.
         *self.discard_queue.write().unwrap() = true;
+    }
+}
+
+#[cfg(all(test, feature = "flutter"))]
+mod round_permission_tests {
+    use super::*;
+    use crate::flutter::FlutterHandler;
+
+    type TestSession = Session<FlutterHandler>;
+
+    fn flags(s: &TestSession) -> (bool, bool, bool) {
+        (
+            *s.server_keyboard_enabled.read().unwrap(),
+            *s.server_clipboard_enabled.read().unwrap(),
+            *s.server_file_transfer_enabled.read().unwrap(),
+        )
+    }
+
+    fn change(permission: Permission, enabled: bool) -> PermissionInfo {
+        PermissionInfo {
+            permission: permission.into(),
+            enabled,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reconnect_defaults_only_apply_after_login_and_ignore_late_updates() {
+        let s = TestSession::default();
+        let mut old = RoundPermissions::new(s.connection_round_state.lock().unwrap().new_round());
+        assert!(old.publish(&s, true));
+        for p in [Permission::Keyboard, Permission::Clipboard, Permission::File] {
+            assert!(old.update(&s, true, &change(p, false)));
+        }
+        assert_eq!(flags(&s), (false, false, false));
+        let current = RoundPermissions::new(s.connection_round_state.lock().unwrap().new_round());
+        assert!(current.publish(&s, false));
+        assert_eq!(flags(&s), (false, false, false));
+        assert!(current.publish(&s, true));
+        assert!(!old.update(&s, true, &change(Permission::File, false)));
+        assert!(!old.publish(&s, false));
+        assert_eq!(flags(&s), (true, true, true));
+    }
+
+    #[test]
+    fn explicit_denials_survive_login_and_current_round_changes_take_effect() {
+        let s = TestSession::default();
+        let mut current = RoundPermissions::new(s.connection_round_state.lock().unwrap().new_round());
+        assert!(current.publish(&s, false));
+        assert!(current.update(&s, false, &change(Permission::File, false)));
+        assert!(current.update(&s, false, &change(Permission::Clipboard, false)));
+        assert!(current.update(&s, false, &change(Permission::Keyboard, true)));
+        assert_eq!(flags(&s), (false, false, false));
+        assert!(current.publish(&s, true));
+        assert_eq!(flags(&s), (true, false, false));
+        assert!(current.update(&s, true, &change(Permission::File, true)));
+        assert!(current.update(&s, true, &change(Permission::Keyboard, false)));
+        assert_eq!(flags(&s), (false, false, true));
     }
 }
