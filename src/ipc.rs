@@ -1041,7 +1041,7 @@ async fn handle(data: Data, stream: &mut Connection) {
         },
         Data::Options(value) => match value {
             None => {
-                let v = Config::get_options();
+                let v = ipc_options(Config::get_options());
                 allow_err!(stream.send(&Data::Options(Some(v))).await);
             }
             Some(value) => {
@@ -1066,10 +1066,12 @@ async fn handle(data: Data, stream: &mut Connection) {
             allow_err!(stream.send(&Data::SyncConfig(None)).await);
         }
         Data::SyncConfig(None) => {
+            let mut config2 = Config2::get();
+            config2.options = ipc_options(config2.options);
             allow_err!(
                 stream
                     .send(&Data::SyncConfig(Some(
-                        (Config::get(), Config2::get()).into()
+                        (Config::get(), config2).into()
                     )))
                     .await
             );
@@ -1937,19 +1939,33 @@ pub async fn get_rendezvous_server(ms_timeout: u64) -> (String, Vec<String>) {
     }
 }
 
+fn ipc_options(options: HashMap<String, String>) -> HashMap<String, String> {
+    #[cfg(windows)]
+    {
+        let mut options = options;
+        options.remove(config::keys::OPTION_REG_RECOVERY);
+        options
+    }
+    #[cfg(not(windows))]
+    options
+}
+
 async fn get_options_(ms_timeout: u64) -> ResultType<HashMap<String, String>> {
     let mut c = connect(ms_timeout, "").await?;
     c.send(&Data::Options(None)).await?;
     if let Some(Data::Options(Some(value))) = c.next_timeout(ms_timeout).await? {
+        let value = ipc_options(value);
         Config::set_options(value.clone());
         Ok(value)
     } else {
-        Ok(Config::get_options())
+        Ok(ipc_options(Config::get_options()))
     }
 }
 
 pub async fn get_options_async() -> HashMap<String, String> {
-    get_options_(1000).await.unwrap_or(Config::get_options())
+    get_options_(1000)
+        .await
+        .unwrap_or_else(|_| ipc_options(Config::get_options()))
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -1977,6 +1993,7 @@ pub fn set_option(key: &str, value: &str) {
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn set_options(value: HashMap<String, String>) -> ResultType<()> {
+    let value = ipc_options(value);
     let _nat = CheckTestNatType::new();
     if let Ok(mut c) = connect(1000, "").await {
         c.send(&Data::Options(Some(value.clone()))).await?;

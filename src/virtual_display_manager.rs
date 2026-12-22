@@ -724,6 +724,28 @@ pub mod amyuni_idd {
         Ok(())
     }
 
+    fn should_unplug_privacy_monitor(name: &str, active: &[String]) -> ResultType<bool> {
+        let found = !name.is_empty()
+            && active.iter().any(|device| device.split('\0').next() == Some(name));
+        // The Amyuni unplug request takes no monitor identifier.
+        if found && active.len() > 1 {
+            bail!("Cannot select {name} among multiple active Amyuni displays");
+        }
+        Ok(found)
+    }
+
+    pub(crate) fn recover_privacy_monitor(name: &str) -> ResultType<()> {
+        let active = windows::get_device_names(Some(super::AMYUNI_IDD_DEVICE_STRING));
+        if !should_unplug_privacy_monitor(name, &active)? {
+            return Ok(());
+        }
+        plug_monitor_(false, Some(Duration::from_secs(6)))?;
+        if is_my_display(name) {
+            bail!("Privacy mode display {name} is still attached");
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn get_monitor_count() -> usize {
         windows::get_device_names(Some(super::AMYUNI_IDD_DEVICE_STRING)).len()
@@ -734,6 +756,24 @@ pub mod amyuni_idd {
         windows::get_device_names(Some(super::AMYUNI_IDD_DEVICE_STRING))
             .iter()
             .any(|s| windows::is_device_name(s, name))
+    }
+
+    #[cfg(test)]
+    mod recovery_tests {
+        use super::*;
+
+        #[test]
+        fn restart_unplugs_only_the_recorded_amyuni_display() {
+            let saved = r"\\.\DISPLAY2";
+            let display = format!("{saved}\0");
+            let other = String::from("\\\\.\\DISPLAY3\0");
+            let should_unplug = |active: &[String]| should_unplug_privacy_monitor(saved, active);
+            assert!(should_unplug(std::slice::from_ref(&display)).unwrap());
+            assert!(!should_unplug(&[]).unwrap());
+            assert!(!should_unplug(std::slice::from_ref(&other)).unwrap());
+            assert!(!should_unplug(&[other.clone(), String::from("\\\\.\\DISPLAY4\0")]).unwrap());
+            assert!(should_unplug(&[display, other]).is_err());
+        }
     }
 }
 
