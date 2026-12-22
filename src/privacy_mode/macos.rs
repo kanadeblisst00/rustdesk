@@ -79,3 +79,28 @@ impl Drop for PrivacyModeImpl {
         self.clear();
     }
 }
+
+/// Most closes lock before the connection loop turns privacy mode off, and a lock shortcut
+/// injected while the tap and the blackout are torn down can be lost (#15875).
+pub fn turn_off_before_lock(conn_id: i32) {
+    if super::get_privacy_mode_conn_id() == Some(conn_id) {
+        if let Some(Err(e)) = super::turn_off_privacy(conn_id, None) {
+            hbb_common::log::error!("Failed to turn off privacy mode before locking: {}", e);
+        }
+    }
+}
+
+#[test]
+fn only_the_owner_exits_privacy_before_lock() {
+    let mut mode = PrivacyModeImpl::new(PRIVACY_MODE_IMPL);
+    // Simulate ownership without installing an event tap or blanking a display.
+    mode.conn_id = 42;
+    let previous = super::PRIVACY_MODE.lock().unwrap().replace(Box::new(mode));
+    turn_off_before_lock(41);
+    let after_other = super::get_privacy_mode_conn_id();
+    turn_off_before_lock(42);
+    let after_owner = super::get_privacy_mode_conn_id();
+    *super::PRIVACY_MODE.lock().unwrap() = previous;
+    assert_eq!(after_other, Some(42));
+    assert_eq!(after_owner, Some(0));
+}
