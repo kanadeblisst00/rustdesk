@@ -3,16 +3,18 @@ use std::time::Duration;
 
 const PREFIX: &str = "RustDesk process RPC: ";
 
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+
 pub fn timeout(operation: &str, args: &Map<String, Value>) -> Duration {
     match operation {
         "wait_for_process" => Duration::from_millis(
             args.get("timeout_ms").and_then(Value::as_u64).unwrap_or(1000).min(60000) + 3000,
-        ).max(Duration::from_secs(15)),
+        ).max(DEFAULT_TIMEOUT),
         "run_process" | "run_workspace_process" | "run_workspace_bundle" | "write_workspace_file"
         | "seal_workspace" | "get_artifact_manifest" | "publish_artifact"
         | "reconcile_process" | "probe_environment" | "begin_workspace_download"
         | "finish_workspace_download" => Duration::from_secs(30),
-        _ => Duration::from_secs(15),
+        _ => DEFAULT_TIMEOUT,
     }
 }
 

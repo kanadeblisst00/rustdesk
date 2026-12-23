@@ -4,7 +4,7 @@
 
 两端均须更新到包含本功能的 `mcp` 构建。控制端启用 MCP；被控端只需要 RustDesk 终端访问授权，不必开启 HTTP MCP 监听。Python、编译器、SDK 和项目依赖仍属于目标机器的构建环境，命令任务本身不需要 Python。
 
-首次调用可以直接发送作业请求。`get_capabilities(session)` 可查询当前连接的远端能力，协商被拒时返回结构化错误。已协商的会话重连后须重新协商。若远端声明的能力不支持所请求的操作或参数，控制端返回 `not_sent`。`read_process_output` 保留原始参数，遇到明确拒绝、断线或超时不会删除 `include_base64` 或自动重发。
+调用方可以直接使用作业和工作区工具。首次调用和重连后的首次调用自动查询远端能力，同一连接的并发调用共用成功的协商结果。`get_capabilities(session)` 可主动刷新能力。协商失败时业务请求未发送。若远端声明的能力不支持所请求的操作或参数，控制端返回 `not_sent`。`read_process_output` 保留原始参数，遇到明确拒绝、断线或超时不会删除 `include_base64` 或自动重发。
 
 先通过 `connect_device(kind:"terminal")` 完成认证。无需打开 PTY，直接调用：
 
@@ -159,7 +159,9 @@ Windows shell 示例（可执行文件路径需按目标实际安装核对）：
 
 stdio 代理默认允许 8 个并发 HTTP 请求，最多保留 32 个待完成请求，输出按 JSON-RPC ID 对应，回复顺序可能不同。初始化会先完成，协商版本后才转发后续调用；EOF 前已接收的请求会处理完。可用 `--max-parallel 1` 串行运行。代理从不重放失败或结果不确定的动作；需要顺序的桌面输入应由调用方等待上一条结果或使用已观察的动作批次。
 
-HTTP 为 `wait_for_event` 单独保留 4 个名额，普通请求保留 8 个名额。长事件等待不会占满状态查询、取消和其他操作的容量；超限返回 429。命令状态、磁盘日志和取消请求不等待源码/产物散列持有的元数据锁。
+普通 HTTP 请求上限为 65 秒，stdio 默认 70 秒。连接排队与认证分别计时，`connect_device` 的 HTTP 和代理上限分别为 152 秒和 155 秒。`recover_processes` 计入协商、状态和零等待输出，分别最多 107 秒和 110 秒。请求取消只结束本次等待，已发出的命令须用原 `job_id` 查询，停止作业仍需显式调用 `cancel_process`。
+
+长等待共享 4 个名额，普通请求保留 8 个名额。长事件等待不会占满状态查询、取消和其他操作的容量；超限返回 429。命令状态、磁盘日志和取消请求不等待源码/产物散列持有的元数据锁。
 
 ## 无界面控制端
 
@@ -292,7 +294,7 @@ publish_artifact({
 
 ## 2026-10-09 排查接口补充
 
-- `wait_for_process.timeout_ms` 最大 60000；远程请求等待预算同步放宽到指定等待加 3 秒（至少 15 秒），HTTP 总上限 65 秒、stdio 默认 70 秒。它仍会因新输出/阶段变化提前返回。进程等待与事件等待共享 4 个 HTTP 等待槽，控制调用保留独立容量。
+- `wait_for_process.timeout_ms` 最大 60000；远程请求等待预算同步放宽到指定等待加 3 秒（至少 15 秒），加上首次能力协商和响应余量，HTTP 最长 80 秒，stdio 最长 83 秒。它仍会因新输出/阶段变化提前返回。进程等待与事件等待共享 4 个 HTTP 等待槽，控制调用保留独立容量。
 - `wait_for_process.tail_lines`：每流只返回末尾 1–1000 行，受 `max_bytes` 限制；`*_offset` 仍决定何时被新输出唤醒，回包按 `next_offset` 续读。指定 tail 表示主动省略旧日志。
 - `run_process` / `run_workspace_process` 的 `retain_logs:false`：stdout/stderr/setup 只读取、丢弃，不把内容写入日志；原有字节上限及超限策略仍生效。请求参数、环境覆盖和任务状态仍保留，完成后用 `remove_process` / `remove_processes` 删除。不会自动删除旧任务。
 - PowerShell 已有 `-NoProfile`，现在默认设置 `$ProgressPreference='SilentlyContinue'`，然后单独解析调用方脚本，保持开头 `using` / `param` 声明可用。脚本可以主动覆盖偏好。参考 [Microsoft PowerShell 偏好变量](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_preference_variables?view=powershell-5.1#progresspreference)。GBK 自动回退原已存在；不将所有失败都强行解释为 GBK。
@@ -373,7 +375,7 @@ wxrobot、wxrobot_api、wxcode 的部署输入问题，we-rss-client 的随机�
 
 ### 新接口与安全边界
 
-`get_capabilities(session:<terminal UUID>)` 返回 controller/peer 两端的协议、平台、包版本、操作和完整参数 schema；远端必须实际回复才能 negotiated:true。旧 peer 返回 Unknown process operation 时报告 negotiated:false、operations:[]。已协商的能力按连接轮次保存；重连后旧缓存阻止发送并要求重新协商。没有协商过的旧调用继续原兼容路径。
+`get_capabilities(session:<terminal UUID>)` 返回 controller/peer 两端的协议、平台、包版本、操作和完整参数 schema；远端必须实际回复才能 negotiated:true。协商被拒会返回结构化错误。能力缓存仅适用于当前连接轮次，重连后自动按需协商。
 
 build_commit 来自可选编译变量 RUSTDESK_MCP_BUILD_COMMIT，未提供时为 null。executable_sha256 是每次观察时磁盘 current_exe 文件的哈希，**不是内存中已加载映像的证明**；字段中明确标注范围。发布验收仍应结合构建输入指纹和部署文件校验，不能只看版本字符串。
 

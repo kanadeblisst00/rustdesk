@@ -57,12 +57,21 @@ pub(super) fn annotate(s: &crate::flutter::FlutterSession, info: &mut Value) {
             "files":"authenticated file session and matching transport nonce; path access is checked separately"}});
 }
 
-pub(super) fn wait(id: SessionID, original: &crate::flutter::FlutterSession,
-    state: &SessionState, args: &Map<String, Value>) -> ToolResult {
-    let deadline = Instant::now() + Duration::from_millis(number(args,"timeout_ms",12000) as u64);
-    let channel = args.get("channel").and_then(Value::as_str).unwrap_or("authentication");
+pub(super) fn wait(
+    budget: &RequestBudget,
+    id: SessionID,
+    original: &crate::flutter::FlutterSession,
+    state: &SessionState,
+    args: &Map<String, Value>,
+) -> ToolResult {
+    let deadline = Instant::now() + Duration::from_millis(number(args, "timeout_ms", 12000) as u64);
+    let channel = args
+        .get("channel")
+        .and_then(Value::as_str)
+        .unwrap_or("authentication");
     let mut file_probe_sent = false;
     loop {
+        budget.check()?;
         let s = session::get(id)?;
         if !Arc::ptr_eq(&s, original) { return Err("Session changed while waiting for readiness".into()); }
         let mut info = session::info(id, &s);
@@ -86,9 +95,7 @@ pub(super) fn wait(id: SessionID, original: &crate::flutter::FlutterSession,
             return Ok(success(info));
         }
         if authenticated && channel == "processes" {
-            let query = json!({"session":id.to_string()});
-            let result = process::negotiate_with_timeout(id, &s, state,
-                query.as_object().ok_or("Invalid readiness query")?, Some(deadline.saturating_duration_since(Instant::now())));
+            let result = process::ensure_negotiated(budget, id, &s, state, deadline);
             match result {
                 Ok(_) => continue,
                 Err(error) => info["channel_error"] = json!(error),

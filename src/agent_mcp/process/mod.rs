@@ -61,27 +61,18 @@ impl Pending {
 pub(super) struct State {
     pending: Mutex<HashMap<String, Pending>>,
     capabilities: Mutex<Option<(u64, Arc<Value>)>>,
+    negotiation: rustdesk_agent_mcp::queue::OperationQueue,
 }
 
 impl State {
     pub(super) fn negotiated(&self, generation: u64) -> bool {
-        self.capabilities.lock().unwrap().as_ref().is_some_and(|(observed,_)| *observed == generation)
+        self.peer(generation).is_some()
     }
 
-    fn validate_operation(
-        &self,
-        generation: u64,
-        name: &str,
-        args: &Map<String, Value>,
-    ) -> Result<(), String> {
-        let cached = self.capabilities.lock().unwrap().clone();
-        let Some((observed, peer)) = cached else {
-            return Ok(());
-        };
-        if observed != generation {
-            return Err("Connection changed; negotiate get_capabilities(session) again before sending operations".into());
-        }
-        rustdesk_agent_mcp::process_rpc::validate_peer(&peer, name, args)
+    fn peer(&self, generation: u64) -> Option<Arc<Value>> {
+        self.capabilities.lock().unwrap().as_ref()
+            .filter(|(observed, _)| *observed == generation)
+            .map(|(_, peer)| Arc::clone(peer))
     }
 }
 
@@ -135,180 +126,313 @@ pub(crate) fn response(peer: &str, terminal: bool, msg: &Message) -> bool {
 }
 
 pub(super) fn call(
+    budget: &RequestBudget,
     id: SessionID,
     s: &crate::flutter::FlutterSession,
     state: &SessionState,
     name: &str,
     args: &Map<String, Value>,
 ) -> ToolResult {
-    let generation = state.generation();
-    state
-        .process
-        .validate_operation(generation, name, args)
+    let rpc = Rpc::new(budget, id, s, state);
+    let peer = rpc
+        .peer(
+            false,
+            Instant::now() + rustdesk_agent_mcp::process_rpc::DEFAULT_TIMEOUT,
+        )
         .map_err(|error| {
-            rustdesk_agent_mcp::process_rpc::failure(
-                name,
-                &uuid::Uuid::new_v4().to_string(),
-                args,
-                Delivery::NotSent,
-                FailureKind::CapabilityMismatch,
-                &error,
+            // Only the read-only handshake may have been delivered.
+            RpcFailure::unsent(
+                error.kind,
+                format!("Capability negotiation: {}", error.message),
             )
+            .render(name, args)
         })?;
-    request(id, s, state, generation, name, args, None)
+    rustdesk_agent_mcp::process_rpc::validate_peer(&peer, name, args).map_err(|error| {
+        RpcFailure::unsent(FailureKind::CapabilityMismatch, error).render(name, args)
+    })?;
+    let deadline = Instant::now() + rustdesk_agent_mcp::process_rpc::timeout(name, args);
+    rpc.request(name, args, deadline)
+        .map(|(value, _)| success(value))
+        .map_err(|error| error.render(name, args))
 }
 
-pub(super) fn negotiate(id: SessionID, s: &crate::flutter::FlutterSession,
-    state: &SessionState, args: &Map<String, Value>) -> ToolResult {
-    negotiate_with_timeout(id, s, state, args, None)
+pub(super) fn ensure_negotiated(
+    budget: &RequestBudget,
+    id: SessionID,
+    s: &crate::flutter::FlutterSession,
+    state: &SessionState,
+    deadline: Instant,
+) -> Result<(), String> {
+    Rpc::new(budget, id, s, state)
+        .peer(false, deadline)
+        .map(|_| ())
+        .map_err(|e| e.render("get_process_capabilities", &Map::new()))
 }
 
-pub(super) fn negotiate_with_timeout(id: SessionID, s: &crate::flutter::FlutterSession,
-    state: &SessionState, args: &Map<String, Value>, timeout: Option<Duration>) -> ToolResult {
-    let generation = state.generation();
-    let query = json!({"session":args.get("session")});
-    let mut response = request(
-        id,
-        s,
-        state,
-        generation,
-        "get_process_capabilities",
-        query.as_object().ok_or("Invalid capability query")?,
-        timeout,
-    )?;
-    let mut peer = response["structuredContent"].take();
-    if peer["protocol"] != model::WIRE_VERSION || peer["negotiated"] != true || !peer["operations"].is_array() {
-        return Err("Invalid remote capability response".into());
-    }
-    if generation != state.generation() {
-        return Err("Connection changed during capability negotiation; query again".into());
-    }
-    *state.process.capabilities.lock().unwrap() = Some((generation, Arc::new(peer.clone())));
+pub(super) fn negotiate(
+    budget: &RequestBudget,
+    id: SessionID,
+    s: &crate::flutter::FlutterSession,
+    state: &SessionState,
+    args: &Map<String, Value>,
+) -> ToolResult {
+    let rpc = Rpc::new(budget, id, s, state);
+    let report = rpc
+        .peer(
+            true,
+            Instant::now() + rustdesk_agent_mcp::process_rpc::DEFAULT_TIMEOUT,
+        )
+        .map_err(|e| e.render("get_process_capabilities", args))?;
+    let mut peer = report.as_ref().clone();
     let mut controller = capabilities::observe();
     if args.get("summary_only") == Some(&Value::Bool(true)) {
         capabilities::summarize(&mut controller);
         capabilities::summarize(&mut peer);
     }
     Ok(success(json!({"session":id.to_string(),"negotiated":true,
-        "device_id":s.lc.read().unwrap().get_id(),"connection_generation":generation,"observed_at_ms":store::now(),
+        "device_id":s.lc.read().unwrap().get_id(),"connection_generation":rpc.generation,"observed_at_ms":store::now(),
         "controller":controller,"peer":peer})))
 }
 
-fn request(
-    id: SessionID,
-    s: &crate::flutter::FlutterSession,
-    state: &SessionState,
-    generation: u64,
-    name: &str,
-    args: &Map<String, Value>,
-    timeout: Option<Duration>,
-) -> ToolResult {
-    let request_id = uuid::Uuid::new_v4().to_string();
-    let failure = |delivery: Delivery, kind: FailureKind, message: &str| {
-        rustdesk_agent_mcp::process_rpc::failure(name, &request_id, args, delivery, kind, message)
-    };
-    let not_ready = |delivery: Delivery, message: &str| {
-        failure(
-            delivery,
-            if message == "Session is not authenticated yet" {
-                FailureKind::AuthRequired
-            } else {
-                FailureKind::Disconnected
-            },
+struct RpcFailure {
+    kind: FailureKind,
+    delivery: Delivery,
+    request_id: String,
+    message: String,
+}
+
+impl RpcFailure {
+    fn unsent(kind: FailureKind, message: String) -> Self {
+        Self {
+            kind,
+            delivery: Delivery::NotSent,
+            request_id: uuid::Uuid::new_v4().to_string(),
             message,
-        )
-    };
-    if !s.is_terminal() {
-        return Err(failure(
-            Delivery::NotSent,
-            FailureKind::AuthRequired,
-            "An authenticated terminal session is required",
-        ));
+        }
     }
-    session::ready(s).map_err(|e| not_ready(Delivery::NotSent, &e))?;
-    {
-        let mut pending = state.process.pending.lock().unwrap();
-        if pending.len() >= 8 {
+
+    fn render(self, name: &str, args: &Map<String, Value>) -> String {
+        rustdesk_agent_mcp::process_rpc::failure(
+            name,
+            &self.request_id,
+            args,
+            self.delivery,
+            self.kind,
+            &self.message,
+        )
+    }
+}
+
+struct Rpc<'a> {
+    budget: &'a RequestBudget,
+    id: SessionID,
+    session: &'a crate::flutter::FlutterSession,
+    state: &'a SessionState,
+    generation: u64,
+}
+
+impl<'a> Rpc<'a> {
+    fn new(
+        budget: &'a RequestBudget,
+        id: SessionID,
+        session: &'a crate::flutter::FlutterSession,
+        state: &'a SessionState,
+    ) -> Self {
+        Self {
+            budget,
+            id,
+            session,
+            state,
+            generation: state.generation(),
+        }
+    }
+
+    fn peer(&self, refresh: bool, deadline: Instant) -> Result<Arc<Value>, RpcFailure> {
+        let process = &self.state.process;
+        if !refresh {
+            if let Some(peer) = process.peer(self.generation) {
+                return Ok(peer);
+            }
+        }
+        let _permit = process
+            .negotiation
+            .acquire(deadline.saturating_duration_since(Instant::now()), || {
+                self.budget.check()
+            })
+            .map_err(|error| RpcFailure::unsent(FailureKind::Timeout, error))?;
+        if !refresh {
+            if let Some(peer) = process.peer(self.generation) {
+                return Ok(peer);
+            }
+        }
+        let mut query = Map::new();
+        query.insert("session".into(), json!(self.id.to_string()));
+        let (peer, request_id) = self.request("get_process_capabilities", &query, deadline)?;
+        let invalid_reply = |kind, message: &str| RpcFailure {
+            kind,
+            message: message.to_owned(),
+            request_id,
+            delivery: Delivery::RemoteReceived,
+        };
+        if peer["protocol"] != model::WIRE_VERSION
+            || peer["negotiated"] != true
+            || !peer["operations"].is_array()
+        {
+            return Err(invalid_reply(
+                FailureKind::CapabilityMismatch,
+                "Invalid remote capability response",
+            ));
+        }
+        let mut cached = process.capabilities.lock().unwrap();
+        if self.generation != self.state.generation() {
+            return Err(invalid_reply(
+                FailureKind::Disconnected,
+                "Connection changed during capability negotiation",
+            ));
+        }
+        let peer = Arc::new(peer);
+        *cached = Some((self.generation, Arc::clone(&peer)));
+        Ok(peer)
+    }
+
+    fn request(
+        &self,
+        name: &str,
+        args: &Map<String, Value>,
+        deadline: Instant,
+    ) -> Result<(Value, String), RpcFailure> {
+        let Self {
+            budget,
+            id,
+            session: s,
+            state,
+            generation,
+        } = *self;
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let failure = |delivery: Delivery, kind: FailureKind, message: &str| RpcFailure {
+            delivery,
+            kind,
+            request_id: request_id.clone(),
+            message: message.to_owned(),
+        };
+        let not_ready = |delivery: Delivery, message: &str| {
+            failure(
+                delivery,
+                if message == "Session is not authenticated yet" {
+                    FailureKind::AuthRequired
+                } else {
+                    FailureKind::Disconnected
+                },
+                message,
+            )
+        };
+        if !s.is_terminal() {
             return Err(failure(
                 Delivery::NotSent,
-                FailureKind::Capacity,
-                "Too many pending process requests on this session",
+                FailureKind::AuthRequired,
+                "An authenticated terminal session is required",
             ));
         }
-        pending.insert(request_id.clone(), Pending::default());
-    }
-    struct Guard<'a>(&'a State, String);
-    impl Drop for Guard<'_> {
-        fn drop(&mut self) {
-            self.0.pending.lock().unwrap().remove(&self.1);
+        session::ready(s).map_err(|e| not_ready(Delivery::NotSent, &e))?;
+        {
+            let mut pending = state.process.pending.lock().unwrap();
+            if pending.len() >= 8 {
+                return Err(failure(
+                    Delivery::NotSent,
+                    FailureKind::Capacity,
+                    "Too many pending process requests on this session",
+                ));
+            }
+            pending.insert(request_id.clone(), Pending::default());
         }
-    }
-    let _guard = Guard(&state.process, request_id.clone());
-    let msg = encode(
-        &json!({"protocol":model::WIRE_VERSION,"id":request_id,"operation":name,"arguments":args,"receipts":true}),
-    ).map_err(|e| failure(Delivery::NotSent, FailureKind::InvalidRequest, &e))?;
-    if generation != state.generation() {
-        return Err(failure(
-            Delivery::NotSent,
-            FailureKind::Disconnected,
-            "Connection changed before sending the request",
-        ));
-    }
-    session::send(s, crate::client::Data::Message(msg))
-        .map_err(|e| failure(Delivery::NotSent, FailureKind::Disconnected, &e))?;
-    let started = Instant::now();
-    let request_timeout = timeout.unwrap_or_else(|| rustdesk_agent_mcp::process_rpc::timeout(name, args));
-    loop {
-        let received = state
-            .process
-            .pending
-            .lock()
-            .unwrap()
-            .get(&request_id)
-            .is_some_and(|p| p.received);
-        let delivery = if received {
-            Delivery::RemoteReceived
-        } else {
-            Delivery::Queued
-        };
-        let current =
-            session::get(id).map_err(|e| failure(delivery, FailureKind::Disconnected, &e))?;
+        struct Guard<'a>(&'a State, String);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.pending.lock().unwrap().remove(&self.1);
+            }
+        }
+        let _guard = Guard(&state.process, request_id.clone());
+        let msg = encode(
+            &json!({"protocol":model::WIRE_VERSION,"id":request_id,"operation":name,"arguments":args,"receipts":true}),
+        ).map_err(|e| failure(Delivery::NotSent, FailureKind::InvalidRequest, &e))?;
+        let current = session::get(id).map_err(|e| not_ready(Delivery::NotSent, &e))?;
         if !Arc::ptr_eq(&current, s) || generation != state.generation() {
             return Err(failure(
-                delivery,
+                Delivery::NotSent,
                 FailureKind::Disconnected,
-                "Connection changed; query the same job_id after reconnect",
+                "Connection changed before sending the request",
             ));
         }
-        session::ready(s).map_err(|e| not_ready(delivery, &e))?;
-        if let Some(result) = state
-            .process
-            .pending
-            .lock()
-            .unwrap()
-            .get_mut(&request_id)
-            .and_then(|p| p.result.take())
-        {
-            return match result {
-                Ok(result) => Ok(success(result)),
-                Err(error) => Err(failure(
-                    Delivery::RemoteReceived,
-                    FailureKind::RemoteError,
-                    &error,
-                )),
-            };
-        }
-        if started.elapsed() >= request_timeout {
+        budget
+            .check()
+            .map_err(|e| failure(Delivery::NotSent, FailureKind::Timeout, &e))?;
+        if Instant::now() >= deadline {
             return Err(failure(
-                delivery,
+                Delivery::NotSent,
                 FailureKind::Timeout,
-                &format!(
-                    "Remote process request timed out: {name} ({request_id}), deadline {} ms",
-                    request_timeout.as_millis()
-                ),
+                "Request expired before dispatch",
             ));
         }
-        std::thread::sleep(Duration::from_millis(20));
+        session::send(s, crate::client::Data::Message(msg))
+            .map_err(|e| failure(Delivery::NotSent, FailureKind::Disconnected, &e))?;
+        let request_timeout = deadline.saturating_duration_since(Instant::now());
+        loop {
+            let received = state
+                .process
+                .pending
+                .lock()
+                .unwrap()
+                .get(&request_id)
+                .is_some_and(|p| p.received);
+            let delivery = if received {
+                Delivery::RemoteReceived
+            } else {
+                Delivery::Queued
+            };
+            let current =
+                session::get(id).map_err(|e| failure(delivery, FailureKind::Disconnected, &e))?;
+            if !Arc::ptr_eq(&current, s) || generation != state.generation() {
+                return Err(failure(
+                    delivery,
+                    FailureKind::Disconnected,
+                    "Connection changed; query the same job_id after reconnect",
+                ));
+            }
+            session::ready(s).map_err(|e| not_ready(delivery, &e))?;
+            if let Some(result) = state
+                .process
+                .pending
+                .lock()
+                .unwrap()
+                .get_mut(&request_id)
+                .and_then(|p| p.result.take())
+            {
+                return match result {
+                    Ok(result) => Ok((result, request_id)),
+                    Err(error) => Err(failure(
+                        Delivery::RemoteReceived,
+                        FailureKind::RemoteError,
+                        &error,
+                    )),
+                };
+            }
+            budget
+                .check()
+                .map_err(|e| failure(delivery, FailureKind::Timeout, &e))?;
+            if Instant::now() >= deadline {
+                return Err(failure(
+                    delivery,
+                    FailureKind::Timeout,
+                    &format!(
+                        "Remote process request timed out: {name} ({request_id}), deadline {} ms",
+                        request_timeout.as_millis()
+                    ),
+                ));
+            }
+            std::thread::sleep(
+                Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
     }
 }
 

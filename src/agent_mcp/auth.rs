@@ -101,13 +101,24 @@ pub(super) fn settled(details: &serde_json::Value) -> bool {
 }
 
 pub(super) fn wait_for_session(
+    budget: &super::RequestBudget,
     id: crate::flutter_ffi::SessionID,
     session: &crate::flutter::FlutterSession,
     args: &serde_json::Map<String, serde_json::Value>,
 ) -> super::ToolResult {
     let deadline = std::time::Instant::now()
         + std::time::Duration::from_millis(super::number(args, "timeout_ms", 12000) as u64);
+    wait_until(budget, id, session, deadline)
+}
+
+pub(super) fn wait_until(
+    budget: &super::RequestBudget,
+    id: crate::flutter_ffi::SessionID,
+    session: &crate::flutter::FlutterSession,
+    deadline: std::time::Instant,
+) -> super::ToolResult {
     loop {
+        budget.check()?;
         super::writable()?;
         let current = super::session::get(id)?;
         if !Arc::ptr_eq(session, &current) {
@@ -118,6 +129,9 @@ pub(super) fn wait_for_session(
             details["wait_timed_out"] = serde_json::json!(!settled(&details));
             return Ok(super::success(details));
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(
+            std::time::Duration::from_millis(100)
+                .min(deadline.saturating_duration_since(std::time::Instant::now())),
+        );
     }
 }

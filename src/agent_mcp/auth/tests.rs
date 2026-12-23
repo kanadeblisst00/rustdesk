@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    agent_mcp::{session, states, track},
+    agent_mcp::{session, states, track, RequestBudget},
     client::Interface,
     flutter::{sessions, FlutterSession},
     flutter_ffi::SessionID,
@@ -98,6 +98,7 @@ async fn challenge(s: &FlutterSession, preset: &str) -> LoginRequest {
 
 fn connect(timeout: u64) -> Value {
     session::connect(
+        &RequestBudget::default(),
         json!({"device_id":"auth-test-peer", "kind":"terminal", "timeout_ms":timeout})
             .as_object()
             .unwrap(),
@@ -114,15 +115,19 @@ fn disconnected_transport_is_not_authentication_and_wait_expiry_is_explicit() {
     let (id, s, _rx) = terminal();
     begin(&s.lc);
     let args = json!({"timeout_ms":0});
-    let waiting = wait_for_session(id, &s, args.as_object().unwrap()).unwrap();
-    assert_eq!(waiting["structuredContent"]["authentication"], "authenticating");
+    let budget = RequestBudget::default();
+    let waiting = wait_for_session(&budget, id, &s, args.as_object().unwrap()).unwrap();
+    assert_eq!(
+        waiting["structuredContent"]["authentication"],
+        "authenticating"
+    );
     assert_eq!(waiting["structuredContent"]["wait_timed_out"], true);
     s.lc.write().unwrap().peer_info = Some(PeerInfo::default());
-    let ready = wait_for_session(id, &s, args.as_object().unwrap()).unwrap();
+    let ready = wait_for_session(&budget, id, &s, args.as_object().unwrap()).unwrap();
     assert_eq!(ready["structuredContent"]["connected"], true);
     assert_eq!(ready["structuredContent"]["wait_timed_out"], false);
     s.connection_round_state.lock().unwrap().set_disconnected(0);
-    let closed = wait_for_session(id, &s, args.as_object().unwrap()).unwrap();
+    let closed = wait_for_session(&budget, id, &s, args.as_object().unwrap()).unwrap();
     assert_eq!(closed["structuredContent"]["connected"], false);
     assert_eq!(closed["structuredContent"]["authentication"], "disconnected");
     assert_eq!(closed["structuredContent"]["wait_timed_out"], false);
@@ -131,6 +136,75 @@ fn disconnected_transport_is_not_authentication_and_wait_expiry_is_explicit() {
     assert!(!round.is_disconnected());
     assert!(!round.set_disconnected(current - 1));
     assert!(!round.is_disconnected());
+}
+
+#[test]
+fn process_calls_negotiate_once_per_connection_and_do_not_replay() {
+    use crate::agent_mcp::{process, wire::PROCESS};
+    if !isolated("process_calls_negotiate_once_per_connection_and_do_not_replay") {
+        return;
+    }
+    let (id, s, mut rx) = terminal();
+    s.lc.write().unwrap().peer_info = Some(PeerInfo::default());
+    let state = track(id, false).unwrap();
+    let args = json!({"session":id.to_string()});
+    let call = |budget: &RequestBudget| {
+        process::call(
+            budget,
+            id,
+            &s,
+            &state,
+            "list_processes",
+            args.as_object().unwrap(),
+        )
+    };
+    let cancelled = RequestBudget::default();
+    cancelled.cancel();
+    assert!(call(&cancelled).unwrap_err().contains("not_sent"));
+    assert!(rx.try_recv().is_err());
+
+    for (reconnect, handshake) in [(false, true), (false, false), (true, true)] {
+        if reconnect {
+            state.connection_ready();
+        }
+        std::thread::scope(|scope| {
+            let run = scope.spawn(|| call(&RequestBudget::default()));
+            let mut exchange = |operation: &str, result: Value| {
+                let limit = std::time::Instant::now() + Duration::from_secs(3);
+                let msg = loop {
+                    if let Ok(client::Data::Message(msg)) = rx.try_recv() {
+                        break msg;
+                    }
+                    assert!(!run.is_finished() && std::time::Instant::now() < limit);
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                let request = PROCESS.decode(&msg).unwrap().unwrap();
+                assert_eq!(request["operation"], operation);
+                let reply = PROCESS
+                    .encode(&json!({"protocol":request["protocol"],
+                    "id":request["id"],"result":result}))
+                    .unwrap();
+                assert!(process::response("auth-test-peer", true, &reply));
+            };
+            if handshake {
+                let tool = &rustdesk_agent_mcp::catalog::lookup("list_processes")
+                    .unwrap()
+                    .definition;
+                exchange(
+                    "get_process_capabilities",
+                    json!({
+                        "negotiated":true, "protocol":rustdesk_agent_mcp::process::WIRE_VERSION, "operations":[tool]
+                    }),
+                );
+            }
+            exchange("list_processes", json!({"jobs":[]}));
+            assert_eq!(
+                run.join().unwrap().unwrap()["structuredContent"]["jobs"],
+                json!([])
+            );
+        });
+        assert!(rx.try_recv().is_err());
+    }
 }
 
 #[test]
@@ -145,16 +219,33 @@ fn readiness_waits_for_delayed_authentication_on_the_original_uuid() {
         remote.lc.write().unwrap().peer_info = Some(PeerInfo::default());
     });
     let args = json!({"channel":"authentication","timeout_ms":2000});
-    let result = crate::agent_mcp::readiness::wait(id,&s,&state,args.as_object().unwrap()).unwrap();
+    let result = crate::agent_mcp::readiness::wait(
+        &RequestBudget::default(),
+        id,
+        &s,
+        &state,
+        args.as_object().unwrap(),
+    )
+    .unwrap();
     authentication.join().unwrap();
     assert_eq!(result["structuredContent"]["ready"],true);
     assert_eq!(result["structuredContent"]["session"],id.to_string());
     assert_eq!(session::list().len(),1);
     assert_eq!(result["structuredContent"]["readiness"]["command_channel"],"unverified");
     s.connection_round_state.lock().unwrap().set_disconnected(0);
-    let disconnected = crate::agent_mcp::readiness::wait(id,&s,&state,args.as_object().unwrap()).unwrap();
-    assert_eq!(disconnected["structuredContent"]["ready"],false);
-    assert_eq!(disconnected["structuredContent"]["authentication"],"disconnected");
+    let disconnected = crate::agent_mcp::readiness::wait(
+        &RequestBudget::default(),
+        id,
+        &s,
+        &state,
+        args.as_object().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(disconnected["structuredContent"]["ready"], false);
+    assert_eq!(
+        disconnected["structuredContent"]["authentication"],
+        "disconnected"
+    );
 }
 
 #[test]
@@ -170,7 +261,7 @@ fn connect_restarts_a_disconnected_round_and_preserves_the_session() {
     sessions::insert_session(id, ConnType::TERMINAL, s.clone());
     s.connection_round_state.lock().unwrap().set_disconnected(0);
     let args = json!({"device_id":"127.0.0.1:1","kind":"terminal","headless":true,"force_relay":true,"timeout_ms":0});
-    let result = session::connect(args.as_object().unwrap()).unwrap();
+    let result = session::connect(&RequestBudget::default(), args.as_object().unwrap()).unwrap();
     assert_eq!(result["structuredContent"]["session"], id.to_string());
     assert_eq!(s.reconnect_count.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(s.lc.read().unwrap().force_relay);

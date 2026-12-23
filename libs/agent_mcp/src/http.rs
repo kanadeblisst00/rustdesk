@@ -27,23 +27,17 @@ struct HttpState {
 }
 
 pub fn router(server: Arc<Server>) -> Router {
-    Router::new()
-        .route("/mcp", any(handle))
-        .layer(DefaultBodyLimit::max(MAX_BODY))
-        .with_state(HttpState {
-            server,
-            slots: Arc::new(Semaphore::new(8)),
-            wait_slots: Arc::new(Semaphore::new(4)),
-            #[cfg(feature = "local")]
-            stop_slots: Arc::new(Semaphore::new(1)),
-            listen_address: None,
-        })
+    build_router(server, None)
 }
 
 pub fn router_on(server: Arc<Server>, address: SocketAddrV4) -> Router {
-    if *address.ip() == Ipv4Addr::LOCALHOST {
-        return router(server);
-    }
+    build_router(
+        server,
+        (*address.ip() != Ipv4Addr::LOCALHOST).then_some(address),
+    )
+}
+
+fn build_router(server: Arc<Server>, listen_address: Option<SocketAddrV4>) -> Router {
     Router::new()
         .route("/mcp", any(handle))
         .layer(DefaultBodyLimit::max(MAX_BODY))
@@ -53,7 +47,7 @@ pub fn router_on(server: Arc<Server>, address: SocketAddrV4) -> Router {
             wait_slots: Arc::new(Semaphore::new(4)),
             #[cfg(feature = "local")]
             stop_slots: Arc::new(Semaphore::new(1)),
-            listen_address: Some(address),
+            listen_address,
         })
 }
 
@@ -180,10 +174,10 @@ async fn handle(
         )
             .into_response();
     }
-    let Some(context) = context else {
+    let Some(mut context) = context else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let _cancel = crate::context::CancelOnDrop(context.clone());
+    let started = std::time::Instant::now();
     let supplied = supplied.to_owned();
     if method != Method::POST {
         return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response();
@@ -220,6 +214,8 @@ async fn handle(
     let Ok(permit) = slots.try_acquire_owned() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
+    let deadline = context.http_deadline(started, &message);
+    let _cancel = crate::context::CancelOnDrop(context.clone());
     let server = state.server;
     let work = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -235,7 +231,7 @@ async fn handle(
         }
         server.dispatch_authorized(message, &context)
     });
-    match tokio::time::timeout(Duration::from_secs(65), work).await {
+    match tokio::time::timeout_at(deadline.into(), work).await {
         Ok(Ok(Some(value))) => ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response(),
         Ok(Ok(None)) => StatusCode::ACCEPTED.into_response(),
         Ok(Err(_)) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),

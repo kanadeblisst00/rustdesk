@@ -27,6 +27,7 @@ pub(crate) use readiness::response as readiness_response;
 use crate::flutter_ffi::SessionID;
 use hbb_common::{config::LocalConfig, log, tokio};
 use rustdesk_agent_mcp::{
+    context::RequestBudget,
     events::{ByteLog, Events},
     success, Backend, Server, ToolResult,
 };
@@ -251,20 +252,28 @@ impl Backend for DesktopBackend {
         local::authenticate(supplied)
     }
 
-    #[cfg(feature = "mcp-local")]
     fn call_authorized(
         &self, context: &rustdesk_agent_mcp::context::CallContext,
         name: &str, args: &Map<String, Value>,
     ) -> ToolResult {
-        if context.local {
-            return local::call(context, name, args);
-        }
-        if matches!(name, "connect_local" | "get_local_status" | "stop_local")
-            || matches!(args.get("target_type").and_then(Value::as_str), Some("local" | "all"))
+        #[cfg(feature = "mcp-local")]
         {
-            return Err("Local control requires a separate local credential".into());
+            if context.local {
+                return local::call(context, name, args);
+            }
+            if matches!(name, "connect_local" | "get_local_status" | "stop_local")
+                || matches!(args.get("target_type").and_then(Value::as_str), Some("local" | "all"))
+            {
+                return Err("Local control requires a separate local credential".into());
+            }
         }
-        self.call(if name == "disconnect_session" { "disconnect_device" } else { name }, args)
+        #[cfg(feature = "mcp-local")]
+        let name = if name == "disconnect_session" {
+            "disconnect_device"
+        } else {
+            name
+        };
+        Self::remote(context.budget(), name, args)
     }
 
     fn token(&self) -> Option<String> {
@@ -274,13 +283,19 @@ impl Backend for DesktopBackend {
     }
 
     fn call(&self, name: &str, args: &Map<String, Value>) -> ToolResult {
+        Self::remote(&RequestBudget::for_tool(name, args), name, args)
+    }
+}
+
+impl DesktopBackend {
+    fn remote(budget: &RequestBudget, name: &str, args: &Map<String, Value>) -> ToolResult {
         ensure_enabled()?;
         if name == "get_capabilities" {
             if let Some(id) = args.get("session").and_then(Value::as_str) {
                 let id = SessionID::parse_str(id).map_err(|_| "Invalid session UUID")?;
                 let s = session::get(id)?;
                 let state = track(id, false)?;
-                return process::negotiate(id, &s, &state, args);
+                return process::negotiate(budget, id, &s, &state, args);
             }
             return Ok(success(
                 json!({"transport":["streamable-http","stdio-proxy"],
@@ -314,13 +329,13 @@ impl Backend for DesktopBackend {
             if daemon::active() && !flag(args, "headless") {
                 return Err("Background MCP requires connect_device(headless:true)".into());
             }
-            return session::connect(args);
+            return session::connect(budget, args);
         }
         use rustdesk_agent_mcp::catalog::{lookup, Access, Route};
         let tool = lookup(name).ok_or("Unknown tool")?;
         if tool.route == Route::Recovery {
             writable()?;
-            return process::recovery::call(args);
+            return process::recovery::call(budget, args);
         }
         let id =
             SessionID::parse_str(string(args, "session")?).map_err(|_| "Invalid session UUID")?;
@@ -348,14 +363,14 @@ impl Backend for DesktopBackend {
             return desktop::screenshot(id, &s, &state, args);
         }
         if name == "wait_for_session_ready" {
-            return readiness::wait(id, &s, &state, args);
+            return readiness::wait(budget, id, &s, &state, args);
         }
         if name == "terminal_output" {
             if session::ready(&s).is_err() { terminal::reconnected(&state); }
             return terminal::output(&state, args);
         }
         if matches!(tool.route, Route::Process | Route::Workspace) {
-            return process::call(id, &s, &state, name, args);
+            return process::call(budget, id, &s, &state, name, args);
         }
         if matches!(name, "get_connection_info" | "list_displays") {
             let mut info = session::info(id, &s);

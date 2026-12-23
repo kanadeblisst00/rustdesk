@@ -74,9 +74,12 @@ pub(super) fn info(id: SessionID, s: &FlutterSession) -> Value {
     details
 }
 
-pub(super) fn connect(args: &Map<String, Value>) -> ToolResult {
+pub(super) fn connect(budget: &RequestBudget, args: &Map<String, Value>) -> ToolResult {
     let queue = super::connection_queue::get(string(args, "device_id")?, args.get("kind").and_then(Value::as_str).unwrap_or("desktop"));
-    let _connecting = queue.acquire(Duration::from_secs(30), writable)?;
+    let _connecting = queue.acquire(rustdesk_agent_mcp::context::CONNECTION_QUEUE, || {
+        budget.check()?;
+        writable()
+    })?;
     let peer = string(args, "device_id")?;
     if peer.starts_with('-')
         || peer
@@ -97,13 +100,14 @@ pub(super) fn connect(args: &Map<String, Value>) -> ToolResult {
         "files" => ConnType::FILE_TRANSFER,
         _ => ConnType::DEFAULT_CONN,
     };
+    budget.check()?;
     if let Some(s) = sessions::get_session_by_peer_id(peer.into(), conn) {
         if let Some(id) = s.agent_session_ids().first().copied() {
             track(id, false)?;
             if s.connection_round_state.lock().unwrap().is_disconnected() {
                 s.reconnect(flag(args, "force_relay"));
             }
-            return super::auth::wait_for_session(id, &s, args);
+            return super::auth::wait_for_session(budget, id, &s, args);
         }
     }
     prune();
@@ -136,7 +140,7 @@ pub(super) fn connect(args: &Map<String, Value>) -> ToolResult {
             sessions::get_session_by_session_id(&id).ok_or("Session was closed while opening")?;
         if !Arc::ptr_eq(&s, &registered) {
             // A user window may have connected to this peer concurrently with session_add.
-            return super::auth::wait_for_session(id, &registered, args);
+            return super::auth::wait_for_session(budget, id, &registered, args);
         }
         let handler = (*s).clone();
         // RustDesk's existing session loop owns its runtime on this dedicated OS thread.
@@ -155,8 +159,8 @@ pub(super) fn connect(args: &Map<String, Value>) -> ToolResult {
         open_window(peer, kind, flag(args, "force_relay"))?;
     }
     let deadline = Instant::now() + Duration::from_millis(number(args, "timeout_ms", 12000) as u64);
-    let mut found = None;
     while Instant::now() < deadline {
+        budget.check()?;
         writable()?;
         if !allowed(peer) {
             return Err("Device access revoked".into());
@@ -164,22 +168,14 @@ pub(super) fn connect(args: &Map<String, Value>) -> ToolResult {
         if let Some(s) = sessions::get_session_by_peer_id(peer.into(), conn) {
             if let Some(id) = s.agent_session_ids().first().copied() {
                 track(id, headless)?;
-                let mut details = info(id, &s);
-                if super::auth::settled(&details) {
-                    details["wait_timed_out"] = json!(false);
-                    return Ok(success(details));
-                }
-                found = Some(details);
+                return super::auth::wait_until(budget, id, &s, deadline);
             }
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(
+            Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
-    found
-        .map(|mut details| {
-            details["wait_timed_out"] = json!(!super::auth::settled(&details));
-            success(details)
-        })
-        .ok_or_else(|| "RustDesk did not create a session before timeout".into())
+    Err("RustDesk did not create a session before timeout".into())
 }
 
 fn window_event(prefix: &str, peer: &str, kind: &str, force_relay: bool) -> String {

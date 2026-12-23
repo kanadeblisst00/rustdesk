@@ -24,6 +24,30 @@ class ForwardError(ValueError):
         self.details = details
 
 
+def request_timeout(message):
+    """Allow the server's bounded request plus three seconds for transport."""
+    if not isinstance(message, dict) or message.get("method") != "tools/call":
+        return 70
+    params = message.get("params")
+    if not isinstance(params, dict):
+        return 70
+    name, args = params.get("name"), params.get("arguments", {})
+    if not isinstance(name, str) or not isinstance(args, dict):
+        return 70
+    limits = {
+        "connect_device": (100, 120000, 12000, 35),
+        "recover_processes": (100, 30000, 12000, 80),
+        "wait_for_process": (0, 60000, 1000, 23),
+    }
+    if name not in limits:
+        return 70
+    minimum, maximum, default, allowance = limits[name]
+    requested = args.get("timeout_ms", default)
+    if type(requested) is not int or not minimum <= requested <= maximum:
+        return 70
+    return max(70, requested / 1000 + allowance)
+
+
 class Proxy:
     def __init__(self, url, token):
         target = urlsplit(url)
@@ -59,16 +83,7 @@ class Proxy:
         payload = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         if len(payload) > MAX_REQUEST:
             raise ForwardError("payload_too_large", "MCP request exceeds 1 MiB; use write_workspace_file chunks", max_bytes=MAX_REQUEST)
-        timeout = 70
-        if isinstance(message, dict) and message.get("method") == "tools/call":
-            params = message.get("params", {})
-            if isinstance(params, dict) and params.get("name") in ("connect_device", "recover_processes"):
-                arguments = params.get("arguments", {})
-                requested = arguments.get("timeout_ms", 12000) if isinstance(arguments, dict) else 12000
-                if isinstance(requested, (int, float)) and not isinstance(requested, bool):
-                    allowance = 65 if params.get("name") == "recover_processes" else 35
-                    maximum = 30000 if params.get("name") == "recover_processes" else 120000
-                    timeout = max(timeout, min(maximum, max(0, requested)) / 1000 + allowance)
+        timeout = request_timeout(message)
         connection = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
         try:
             connection.request("POST", "/mcp", body=payload, headers={

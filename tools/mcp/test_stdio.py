@@ -76,8 +76,21 @@ class ProxyTest(unittest.TestCase):
             response.read.return_value = b'{"jsonrpc":"2.0","id":1,"result":{}}'
             connection.return_value.getresponse.return_value = response
             proxy_module.Proxy("http://localhost:59940/mcp",TOKEN).forward({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"recover_processes","arguments":{"device_id":"device","timeout_ms":30000}}})
-            connection.assert_called_once_with("127.0.0.1",59940,timeout=95)
+            connection.assert_called_once_with("127.0.0.1",59940,timeout=110)
             self.assertEqual(connection.return_value.request.call_count, 1)
+
+    def test_request_budgets_match_server_limits(self):
+        for name, ms, timeout in [
+            ("connect_device", 120000, 155), ("connect_device", 12000, 70),
+            ("recover_processes", 30000, 110), ("recover_processes", 12000, 92),
+            ("wait_for_process", 60000, 83), ("wait_for_process", 0, 70),
+            ("run_process", 86400000, 70), ("connect_device", 2**128, 70),
+            ("recover_processes", 30001, 70), ("wait_for_process", 60001, 70),
+            ("recover_processes", True, 70), ("recover_processes", 30000.0, 70),
+        ]:
+            with self.subTest(name=name, timeout_ms=ms):
+                message = {"method": "tools/call", "params": {"name": name, "arguments": {"timeout_ms": ms}}}
+                self.assertEqual(proxy_module.request_timeout(message), timeout)
 
     def test_oversized_request_is_rejected_before_http_and_proxy_recovers(self):
         with patch.object(proxy_module.http.client,"HTTPConnection") as connection, patch.object(proxy_module,"emit") as emit:

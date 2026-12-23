@@ -20,23 +20,26 @@ fn process_receipts_and_pre_dispatch_rejections_are_distinct() {
 
 #[cfg(feature = "mcp")]
 #[test]
-fn process_schema_is_optional_before_negotiation_and_bound_to_one_connection() {
+fn process_schema_is_cached_only_for_the_negotiated_connection() {
     let state = State::default();
     let args = json!({"session":"s","job_id":"j","stream":"stdout","include_base64":false});
     let args = args.as_object().unwrap();
     let name = "read_process_output";
-    state.validate_operation(0, name, args).unwrap();
+    assert!(state.peer(0).is_none());
     let mut report = capabilities::observe();
     *state.capabilities.lock().unwrap() = Some((0, Arc::new(report.clone())));
     capabilities::summarize(&mut report);
     assert!(report.get("operations").is_none());
     assert!(state.negotiated(0));
-    state.validate_operation(0, name, args).unwrap();
+    rustdesk_agent_mcp::process_rpc::validate_peer(&state.peer(0).unwrap(), name, args).unwrap();
     assert!(!state.negotiated(1));
-    assert!(state.validate_operation(1, name, args).is_err());
+    assert!(state.peer(1).is_none());
     let unsupported = json!({"protocol":model::WIRE_VERSION,"negotiated":true,"operations":[]});
     *state.capabilities.lock().unwrap() = Some((1, Arc::new(unsupported)));
-    assert!(state.validate_operation(1, name, args).is_err());
+    assert!(
+        rustdesk_agent_mcp::process_rpc::validate_peer(&state.peer(1).unwrap(), name, args)
+            .is_err()
+    );
 }
 use std::path::PathBuf;
 

@@ -280,3 +280,33 @@ async fn wildcard_listener_serves_authenticated_requests_and_releases_port() {
         .unwrap();
     assert_eq!(replacement.local_addr().unwrap().port(), port);
 }
+
+#[tokio::test]
+#[ignore = "real 66 second HTTP wait"]
+async fn slow_connection_outlives_the_old_http_limit() {
+    use std::time::{Duration, Instant};
+    struct Slow;
+    impl Backend for Slow {
+        fn token(&self) -> Option<String> {
+            Some(TOKEN.into())
+        }
+        fn call(&self, name: &str, _: &Map<String, Value>) -> ToolResult {
+            assert_eq!(name, "connect_device");
+            std::thread::sleep(Duration::from_secs(66));
+            Ok(success(json!({"connected":true})))
+        }
+    }
+    let app = http::router(Arc::new(Server::new(Arc::new(Slow))));
+    let mut req = request("127.0.0.1:59940", &[TOKEN], false);
+    *req.body_mut() = Body::from(json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"connect_device","arguments":{"device_id":"123456789","timeout_ms":120000}}}).to_string());
+    let start = Instant::now();
+    let response = app.oneshot(req).await.unwrap();
+    eprintln!("HTTP {} after {:?}", response.status(), start.elapsed());
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    let message: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(message["result"]["structuredContent"]["connected"], true);
+}

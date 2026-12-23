@@ -15,7 +15,7 @@ fn can_reconnect(details: &Value, transport_closed: bool) -> bool {
         )
 }
 
-pub(in super::super) fn call(args: &Map<String, Value>) -> ToolResult {
+pub(in super::super) fn call(budget: &RequestBudget, args: &Map<String, Value>) -> ToolResult {
     let arguments = Value::Object(args.clone());
     rustdesk_agent_mcp::process::validate("recover_processes", &arguments)?;
     let device = string(args, "device_id")?;
@@ -31,7 +31,10 @@ pub(in super::super) fn call(args: &Map<String, Value>) -> ToolResult {
         .find(|info| info["device_id"] == device && info["kind"] == "terminal");
     let connection = if let Some(info) = existing {
         let queue = connection_queue::get(device, "terminal");
-        let _guard = queue.acquire(Duration::from_secs(30), writable)?;
+        let _guard = queue.acquire(rustdesk_agent_mcp::context::CONNECTION_QUEUE, || {
+            budget.check()?;
+            writable()
+        })?;
         let id = SessionID::parse_str(info["session"].as_str().ok_or("Missing terminal session")?)
             .map_err(|e| e.to_string())?;
         let s = session::get(id)?;
@@ -44,17 +47,20 @@ pub(in super::super) fn call(args: &Map<String, Value>) -> ToolResult {
             .is_some_and(|tx| tx.is_closed())
             || s.connection_round_state.lock().unwrap().is_disconnected();
         if reconnect && can_reconnect(&info, closed) {
+            budget.check()?;
             s.reconnect(flag(args, "force_relay"));
         }
         if reconnect && info["connected"] != true {
-            auth::wait_for_session(id, &s, args)?["structuredContent"].clone()
+            auth::wait_for_session(budget, id, &s, args)?["structuredContent"].clone()
         } else {
             info
         }
     } else if reconnect {
         let connect = json!({"device_id":device,"kind":"terminal","headless":true,"force_relay":flag(args,"force_relay"),"timeout_ms":number(args,"timeout_ms",12000)});
-        session::connect(connect.as_object().ok_or("Invalid recovery connection")?)?
-            ["structuredContent"]
+        session::connect(
+            budget,
+            connect.as_object().ok_or("Invalid recovery connection")?,
+        )?["structuredContent"]
             .clone()
     } else {
         json!({"device_id":device,"kind":"terminal","connected":false,"authentication":"connection_required"})
@@ -70,6 +76,7 @@ pub(in super::super) fn call(args: &Map<String, Value>) -> ToolResult {
         let s = session::get(id)?;
         let state = track(id, false)?;
         let response = super::call(
+            budget,
             id,
             &s,
             &state,
