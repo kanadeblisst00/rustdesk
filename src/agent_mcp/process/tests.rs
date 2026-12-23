@@ -1246,6 +1246,45 @@ fn wait_on_start_preserves_job_identity_and_never_cancels_or_relaunches() {
 }
 
 #[test]
+fn peer_catalog_matches_terminal_routes_and_platform_limits() {
+    let report = capabilities::observe();
+    let operations = report["operations"].as_array().unwrap();
+    let expected: Vec<_> = rustdesk_agent_mcp::catalog::tools()
+        .into_iter()
+        .filter(|tool| model::is_tool(tool["name"].as_str().unwrap()))
+        .filter(|tool| cfg!(windows) || tool["name"] != "reconcile_process")
+        .map(|tool| tool["name"].clone())
+        .collect();
+    assert_eq!(operations.len(), if cfg!(windows) { 29 } else { 28 });
+    assert_eq!(
+        operations
+            .iter()
+            .map(|op| op["name"].clone())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(report["receipts"], true);
+    for name in [
+        "run_process",
+        "run_workspace_process",
+        "run_workspace_bundle",
+    ] {
+        let tool = operations.iter().find(|op| op["name"] == name).unwrap();
+        let properties = &tool["inputSchema"]["properties"];
+        assert_eq!(
+            properties.get("environment_script").is_some(),
+            cfg!(windows)
+        );
+        let shells = if cfg!(windows) {
+            json!(["none", "cmd", "powershell"])
+        } else {
+            json!(["none"])
+        };
+        assert_eq!(properties["shell"]["enum"], shells);
+    }
+}
+
+#[test]
 fn capability_summary_keeps_peer_identity_and_omits_parameter_schemas() {
     let mut report = capabilities::observe();
     let full = report.clone();
