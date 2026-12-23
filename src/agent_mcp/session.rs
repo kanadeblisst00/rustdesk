@@ -4,11 +4,8 @@ use crate::{
     flutter::{sessions, FlutterSession},
     flutter_ffi,
 };
-use hbb_common::{
-    base64::{engine::general_purpose::STANDARD, Engine as _},
-    message_proto::*,
-    rendezvous_proto::ConnType,
-};
+use hbb_common::{message_proto::*, rendezvous_proto::ConnType};
+
 pub(super) fn allowed(peer: &str) -> bool {
     let policy = LocalConfig::get_option("agent-mcp-devices");
     policy.trim().is_empty() || policy.split(',').any(|id| id.trim() == peer)
@@ -315,9 +312,9 @@ pub(super) fn call(
                 });
                 send(s, Data::Message(msg))?;
             } else if name.starts_with("terminal_") {
-                terminal(s, state, name, args)?;
+                terminal::send_action(s, state, name, args)?;
                 if name == "terminal_open" {
-                    let mut result = super::terminal::opened(state, number(args, "terminal_id", 1) as i32,
+                    let mut result = terminal::opened(state, number(args, "terminal_id", 1) as i32,
                         number(args, "timeout_ms", 3000) as u64);
                     result["after_cursor"] = json!(cursor);
                     result["queued"] = json!(true);
@@ -330,95 +327,6 @@ pub(super) fn call(
     }
     state.events.push("tool_queued", json!({"tool":name}));
     Ok(success(json!({"queued":true,"after_cursor":cursor})))
-}
-
-fn terminal(
-    s: &FlutterSession,
-    state: &SessionState,
-    name: &str,
-    args: &Map<String, Value>,
-) -> Result<(), String> {
-    if !s.is_terminal() {
-        return Err("A terminal session is required".into());
-    }
-    let id = number(args, "terminal_id", 1) as i32;
-    if name == "terminal_open" {
-        let mut terminals = state.terminals.lock().unwrap();
-        if let Some(terminal) = terminals.get_mut(&id) {
-            if !terminal.begin() { return Ok(()); }
-        } else if terminals.len() >= 16 {
-            return Err("Maximum 16 terminals per session".into());
-        }
-        terminals.entry(id).or_default();
-    } else if !state
-        .terminals
-        .lock()
-        .unwrap()
-        .get(&id)
-        .is_some_and(|terminal| terminal.phase == "ready")
-    {
-        return Err("Terminal is not ready; wait for a successful opened event".into());
-    }
-    let mut action = TerminalAction::new();
-    let rows = number(args, "rows", 24) as u32;
-    let cols = number(args, "cols", 80) as u32;
-    match name {
-        "terminal_open" => action.set_open(OpenTerminal {
-            terminal_id: id,
-            rows,
-            cols,
-            ..Default::default()
-        }),
-        "terminal_input" => action.set_data(TerminalData {
-            terminal_id: id,
-            data: bytes::Bytes::from(string(args, "text")?.to_owned()),
-            ..Default::default()
-        }),
-        "terminal_resize" => action.set_resize(ResizeTerminal {
-            terminal_id: id,
-            rows,
-            cols,
-            ..Default::default()
-        }),
-        "terminal_close" => action.set_close(CloseTerminal {
-            terminal_id: id,
-            ..Default::default()
-        }),
-        _ => return Err("Unknown terminal operation".into()),
-    }
-    let mut msg = Message::new();
-    super::terminal::mark_action(&mut action);
-    msg.set_terminal_action(action);
-    if let Err(error) = send(s, Data::Message(msg)) {
-        super::terminal::response(state, &json!({"terminal_id":id,"type":"error","message":error}));
-        return Err(error);
-    }
-    Ok(())
-}
-
-pub(super) fn terminal_output(state: &SessionState, args: &Map<String, Value>) -> ToolResult {
-    let terminals = state.terminals.lock().unwrap();
-    let terminal = terminals
-        .get(&(number(args, "terminal_id", 1) as i32))
-        .ok_or("Unknown terminal")?;
-    let (bytes, next, truncated) = terminal.output.read(
-        number(args, "cursor", 0) as u64,
-        number(args, "limit", 65536) as usize,
-    )?;
-    if flag(args, "strip_ansi") || args.get("include_base64") == Some(&Value::Bool(false)) {
-        let text = String::from_utf8_lossy(&bytes);
-        let mut result = json!({"ready":terminal.phase == "ready","state":terminal.phase,"generation":terminal.generation,"details":terminal.details,
-            "text":if flag(args,"strip_ansi") { super::process::plain_terminal_output(&text) } else { text.into_owned() },
-            "next_cursor":next,"truncated":truncated});
-        if args.get("include_base64") != Some(&Value::Bool(false)) || std::str::from_utf8(&bytes).is_err() {
-            result["data_base64"] = json!(STANDARD.encode(&bytes));
-        }
-        return Ok(success(result));
-    }
-    Ok(success(
-        json!({"ready":terminal.phase == "ready","state":terminal.phase,"generation":terminal.generation,"details":terminal.details,"text":String::from_utf8_lossy(&bytes),
-        "data_base64":STANDARD.encode(&bytes),"next_cursor":next,"truncated":truncated}),
-    ))
 }
 
 #[cfg(test)]

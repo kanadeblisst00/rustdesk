@@ -329,7 +329,7 @@ impl Backend for DesktopBackend {
         }
         if name == "terminal_output" {
             if session::ready(&s).is_err() { terminal::reconnected(&state); }
-            return session::terminal_output(&state, args);
+            return terminal::output(&state, args);
         }
         if matches!(tool.route, Route::Process | Route::Workspace) {
             return process::call(id, &s, &state, name, args);
