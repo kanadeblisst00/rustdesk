@@ -7,7 +7,7 @@
 - 删除 `get_screen_text`、`find_text` 两个工具及 `include_ocr` 参数，旧调用在协议入口被拒绝。
 - 删除能力和结果中的 `ocr` / `ocr_details`、识别缓存、环境变量读取、Python 子进程调用、识别专用像素复核。
 - 删除 Python 识别脚本、依赖清单、推理测试、三平台推理 CI 任务和工具包中的识别依赖。
-- `find_ui_element` / `find_element` / `click_text` 仅匹配 UIA 名称与选择条件。无匹配时仍提供截图，`click_text` 返回错误且不发送输入。
+- `find_ui_element` / `click_text` 仅匹配 UIA 名称与选择条件。无匹配时仍提供截图，`click_text` 返回错误且不发送输入。
 - 保留截图编解码和通用辅助进程模块：前者用于远程屏幕，后者仍由 Windows UIA 使用。
 
 ## 本地验证

@@ -123,7 +123,7 @@ fn local_scopes_are_server_granted_and_credentials_cannot_cross_sessions() {
     for name in [
         "screenshot",
         "get_connection_info",
-        "disconnect_session",
+        "disconnect_device",
         "mouse_click",
     ] {
         assert!(call(&reg, &context("bob"), name, click()).is_err());
@@ -159,6 +159,10 @@ fn local_scopes_are_server_granted_and_credentials_cannot_cross_sessions() {
             .len(),
         1
     );
+    let session = json!({"session":"session1"});
+    let closed = call(&reg, &alice, "disconnect_device", session.clone()).unwrap();
+    assert_eq!(closed["structuredContent"]["state"], "closed");
+    assert!(call(&reg, &alice, "get_connection_info", session).is_err());
     assert_eq!(fake.writes.load(Ordering::SeqCst), 0);
 }
 

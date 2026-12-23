@@ -27,7 +27,9 @@ async def verify(read, write):
         assert initialized.serverInfo.name == "rustdesk-agent"
         listed = await session.list_tools()
         names = {t.name for t in listed.tools}
-        assert len(names) == len(listed.tools) == 79
+        assert len(names) == len(listed.tools) == 78
+        assert {"find_ui_element", "disconnect_device"} <= names
+        assert names.isdisjoint({"find_element", "disconnect_session"})
         assert {"start_recording", "get_recording_status", "stop_recording"} <= names
         result = await session.call_tool("get_capabilities", {})
         assert not result.isError and result.structuredContent == {"fixture": True}

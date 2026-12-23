@@ -9,7 +9,7 @@ const SESSION: &str = "get_capabilities wait_for_session_ready list_connections 
     file_directory file_transfer file_create_directory file_rename file_remove file_cancel_job
     file_confirm_override get_recent_events wait_for_event execute_actions";
 const UIA: &str = "run_ui_steps list_windows get_foreground_window focus_window get_ui_tree
-    get_ui_state find_ui_element find_element click_text invoke_ui_element set_ui_value";
+    get_ui_state find_ui_element click_text invoke_ui_element set_ui_value";
 const PROCESS: &str = "run_process get_process_status reconcile_process wait_for_process
     extend_process_timeout list_processes read_process_output cancel_process remove_process
     remove_processes read_remote_file get_environment probe_environment";
@@ -17,12 +17,12 @@ const WORKSPACE: &str = "create_workspace get_workspace begin_workspace_download
     get_workspace_download remove_workspace_download read_workspace_download finish_workspace_download
     get_workspace_upload write_workspace_file read_workspace_file seal_workspace get_artifact_manifest
     publish_artifact remove_workspace run_workspace_process run_workspace_bundle";
-const LOCAL: &str = "get_local_status connect_local disconnect_session stop_local";
+const LOCAL: &str = "get_local_status connect_local stop_local";
 const READ_ONLY: &str =
     "get_capabilities wait_for_session_ready list_connections get_connection_info
     list_displays screenshot get_recording_status clipboard_get terminal_output file_list
     file_directory get_recent_events wait_for_event list_windows get_foreground_window get_ui_tree
-    get_ui_state find_ui_element find_element get_process_status wait_for_process list_processes
+    get_ui_state find_ui_element get_process_status wait_for_process list_processes
     read_process_output read_remote_file get_environment get_workspace get_workspace_download
     read_workspace_download get_workspace_upload read_workspace_file get_artifact_manifest
     get_local_status";

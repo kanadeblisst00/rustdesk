@@ -146,7 +146,7 @@ Windows 可将 `command` 改成 Python 可执行文件的绝对路径。stdout �
 | 观察 | `list_displays`, `select_display`, `screenshot` |
 | 远程桌面录屏 | `start_recording`, `get_recording_status`, `stop_recording` |
 | Windows 窗口 | `list_windows`, `get_foreground_window`, `focus_window` |
-| UIA | `get_ui_tree`, `get_ui_state`, `find_ui_element`, `find_element`, `invoke_ui_element`, `set_ui_value`, `click_text`, `run_ui_steps` |
+| UIA | `get_ui_tree`, `get_ui_state`, `find_ui_element`, `invoke_ui_element`, `set_ui_value`, `click_text`, `run_ui_steps` |
 | 输入 | `mouse_move`, `mouse_click`, `mouse_drag`, `mouse_scroll`, `keyboard_input`, `keyboard_hotkey`, `execute_actions` |
 | 剪贴板 | `clipboard_get`, `clipboard_set` |
 | 终端 | `terminal_open`, `terminal_input`, `terminal_output`, `terminal_resize`, `terminal_close` |
@@ -223,7 +223,7 @@ Windows 被控端首次请求时启动独立 Rust COM UIA 进程，串行处理�
 常用调用：
 
 1. `get_ui_state(session)` 返回 `uia`、`screen` 和 MCP 图片。UIA 不可用时仍可返回截图。
-2. `find_ui_element(session, text, exact?, ignore_case?, automation_id?, control_type?)` 匹配 UIA 控件名称，并同时满足提供的选择条件。`find_element` 是相同实现的别名。默认子串匹配、忽略大小写；`exact:true` 做完整文本匹配。无匹配时返回截图供 agent 的视觉模型判断，不在服务内调用视觉模型。
+2. `find_ui_element(session, text, exact?, ignore_case?, automation_id?, control_type?)` 匹配 UIA 控件名称，并同时满足提供的选择条件。默认子串匹配、忽略大小写；`exact:true` 做完整文本匹配。无匹配时返回截图供 agent 的视觉模型判断，不在服务内调用视觉模型。
 3. `invoke_ui_element(session, element_id, action?)` 优先 InvokePattern，再 TogglePattern；可显式指定 `action:"invoke"` 或 `"toggle"`。`set_ui_value(session, element_id, value)` 使用 ValuePattern，拒绝只读或密码控件。`element_id` 是会话内最新 UIA 快照生成的临时 ID，30 秒后失效；重新取树、切换显示器或重连后应重新查找。被控端再次核对运行时 ID、名称、AutomationId 和控件类型，避免使用已消失/替换的控件。
 4. `click_text` 只查 UIA 控件名称。多个匹配时返回错误和匹配列表，需核对后显式传入从 0 开始的 `match_index`。目标优先使用 Invoke/Toggle；没有这些 Pattern 时重新读取控件边界、核验身份后点击中心。无匹配时默认返回错误和截图，不猜测点击坐标。
 5. 三个操作工具默认返回 `action` / `action_error`、操作后 UIA、更新截图和 `verification.uia_changed/new_frame`。`task_success:null` 明确表示仍需 agent 判断任务是否成功；新帧不一定代表界面变化，UIA 变化也不等同于业务成功。动作超时可能已经生效，**不自动补点或重试**。

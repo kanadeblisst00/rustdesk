@@ -166,7 +166,7 @@ impl<P: Provider> Registry<P> {
             .filter(|s| owns(context, s))
             .cloned()
             .ok_or("Unknown or closed local session")?;
-        if matches!(name, "disconnect_session" | "disconnect_device") {
+        if name == "disconnect_device" {
             self.sessions.lock().unwrap().remove(id);
             return Ok(success(json!({"session":id,"state":"closed"})));
         }

@@ -19,7 +19,7 @@
 | 对比项 | 官方 RustDesk | 本项目（`RustDeskMCP`） |
 | --- | --- | --- |
 | 操作主体 | 人 | 人和 AI Agent 均可 |
-| MCP 接口 | 无 | 内置 Streamable HTTP（默认 **79** 个工具，启用 `mcp-local` 为 **83** 个），附零依赖 `stdio.py` 转发代理 |
+| MCP 接口 | 无 | 内置 Streamable HTTP（默认 **78** 个工具，启用 `mcp-local` 为 **81** 个），附零依赖 `stdio.py` 转发代理 |
 | 远程命令执行 | 仅交互式 PTY 终端 | 新增可断线恢复的持久化后台命令任务、日志落盘与退出码/状态恢复 |
 | Windows 界面自动化 | 无 | 常驻 Rust COM UIA 进程读取窗口/控件树，支持按名称或 `AutomationId` 操作与语义批处理 `run_ui_steps` |
 | 远程构建与产物传输 | 手动传输文件 | 隔离构建工作区、源码 SHA-256 封存、分块断点续传、带备份的原子替换与产物清单校验 |
@@ -236,7 +236,7 @@ claude mcp add --transport http rustdesk http://127.0.0.1:59940/mcp \
 
 ## MCP 工具总览
 
-默认构建提供 **79** 个工具，启用 `mcp-local` 后提供 **83** 个工具（以 `tools/list` 返回的 JSON Schema 为准）：
+默认构建提供 **78** 个工具，启用 `mcp-local` 后提供 **81** 个工具（以 `tools/list` 返回的 JSON Schema 为准）：
 
 | 类别 | 数量 | 工具列表 |
 | --- | --- | --- |
@@ -244,7 +244,7 @@ claude mcp add --transport http rustdesk http://127.0.0.1:59940/mcp \
 | 显示与观察 | 3 | `list_displays`, `select_display`, `screenshot` |
 | 远程桌面录屏 | 3 | `start_recording`, `get_recording_status`, `stop_recording` |
 | Windows 窗口 | 3 | `list_windows`, `get_foreground_window`, `focus_window` |
-| Windows UIA 自动化 | 8 | `get_ui_tree`, `get_ui_state`, `find_ui_element`, `find_element`, `invoke_ui_element`, `set_ui_value`, `click_text`, `run_ui_steps` |
+| Windows UIA 自动化 | 7 | `get_ui_tree`, `get_ui_state`, `find_ui_element`, `invoke_ui_element`, `set_ui_value`, `click_text`, `run_ui_steps` |
 | 键鼠输入与批处理 | 7 | `mouse_move`, `mouse_click`, `mouse_drag`, `mouse_scroll`, `keyboard_input`, `keyboard_hotkey`, `execute_actions` |
 | 剪贴板 | 2 | `clipboard_get`, `clipboard_set` |
 | 交互式终端 | 5 | `terminal_open`, `terminal_input`, `terminal_output`, `terminal_resize`, `terminal_close` |
@@ -252,7 +252,7 @@ claude mcp add --transport http rustdesk http://127.0.0.1:59940/mcp \
 | 事件查询与等待 | 2 | `get_recent_events`, `wait_for_event` |
 | 远程后台命令与环境探测 | 14 | `run_process`, `get_process_status`, `wait_for_process`, `extend_process_timeout`, `list_processes`, `read_process_output`, `cancel_process`, `remove_process`, `remove_processes`, `recover_processes`, `reconcile_process`, `read_remote_file`, `get_environment`, `probe_environment` |
 | 构建工作区与产物传输 | 16 | `create_workspace`, `get_workspace`, `seal_workspace`, `run_workspace_process`, `run_workspace_bundle`, `write_workspace_file`, `read_workspace_file`, `get_workspace_upload`, `begin_workspace_download`, `get_workspace_download`, `read_workspace_download`, `finish_workspace_download`, `remove_workspace_download`, `get_artifact_manifest`, `publish_artifact`, `remove_workspace` |
-| 本机桌面控制（`mcp-local`） | 4 | `get_local_status`, `connect_local`, `disconnect_session`, `stop_local` |
+| 本机桌面控制（`mcp-local`） | 3 | `get_local_status`, `connect_local`, `stop_local` |
 
 - **只读资源**：`rustdesk://sessions`、`rustdesk://capabilities`
 - **提示模板**：`remote_operator`

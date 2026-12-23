@@ -366,7 +366,6 @@ fn automation_tools() -> Vec<Definition> {
         tool("get_ui_tree", "Read bounded remote Windows UIA controls in scope foreground_window (default) or taskbar (including exposed tray controls). Icon labels depend on accessibility providers. Coordinates are original display pixels; IDs expire with the snapshot. compact_text returns one row per control. interactive_only hides unnamed decorative containers.", true, true, vec![("display",integer(0,63)),("scope",choice(&["foreground_window","taskbar"])),("format",choice(&["json","compact_text"])),("interactive_only",boolean())], &[]),
         tool("get_ui_state", "Return a screenshot and optional UIA controls. include_uia defaults true; disable it to skip unavailable or unnecessary control trees. Use screenshot vision for targets without accessible labels.", true, true, {let mut p=observation();p.extend([("scope",choice(&["foreground_window","taskbar"])),("include_uia",boolean())]);p}, &[]),
         tool("find_ui_element", "Find visible UIA controls by accessible name and optional automation_id/control_type. If unavailable or unmatched, inspect the included screenshot with vision.", true, true, query(), &["text"]),
-        tool("find_element", "Alias of find_ui_element: match accessible UIA control names and selectors.", true, true, query(), &["text"]),
         tool("click_text", "Find and activate a unique UIA control by accessible name. Prefer InvokePattern/TogglePattern, otherwise click the verified bounds. Ambiguous text requires match_index. By default returns post-action UIA and a fresh screenshot; never retries an uncertain action.", true, false, {
             let mut p=query();p.push(("match_index",integer(0,511)));p
         }, &["text"]),
@@ -398,7 +397,6 @@ fn local_tools() -> Vec<Definition> {
         tool("get_local_status", "Inspect the explicitly authorized host desktop. Requires the separate local credential; never selects a remote device.", false, true, vec![], &[]),
         tool("connect_local", "Bind the logged-in host desktop. Local control is disabled by default and needs a separate credential. Requested scopes must be granted by host policy. Keep the returned session UUID; screenshot before input.", false, false,
             vec![("kind",choice(&["desktop"])),("desktop_id",string()),("requested_scopes",json!({"type":"array","items":{"type":"string","enum":["desktop.capture","desktop.input"]},"minItems":1,"maxItems":2}))], &["requested_scopes"]),
-        tool("disconnect_session", "Close a local or remote session. This alias retains disconnect_device compatibility.", true, false, vec![], &[]),
         tool("stop_local", "Emergency stop for every local session. Bypasses the desktop queue, cancels remaining steps, attempts held-input release and revokes sessions. Resume requires host settings; uncertain actions are never replayed.", false, false, vec![], &[]),
     ]
 }

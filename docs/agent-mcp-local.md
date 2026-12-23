@@ -62,7 +62,7 @@ Linux 坐标是 X11 根窗口帧缓冲像素，显示器由 RandR 枚举。文�
 
 输入的 `delivery: os_input_api` 只表示系统接受，须再截图确认。失败、超时和取消可能发生在部分输入后，不自动重试。同编号同参数返回记录，同编号不同参数拒绝。每次输入参数的 JSON 记录最多 68 KiB，每会话最多 256 次输入，满后拒绝新操作，不通过淘汰旧记录重放。网关崩溃后不承诺 exactly-once；旧会话失效，客户端应重新观察而非重发。
 
-本机复用 get_connection_info、get_capabilities(session?)、list_displays、screenshot、六个键鼠工具及 disconnect_session（兼容 disconnect_device）。list_connections 默认保留远程语义：本机凭据默认返回空列表，传 target_type: local 或 all 才列本机会话，不泄露远程会话。本机凭据读取 rustdesk://sessions 资源也返回空列表；显式查询工具可列本机目标。
+本机复用 get_connection_info、get_capabilities(session?)、list_displays、screenshot、六个键鼠工具及 disconnect_device。list_connections 默认保留远程语义：本机凭据默认返回空列表，传 target_type: local 或 all 才列本机会话，不泄露远程会话。本机凭据读取 rustdesk://sessions 资源也返回空列表；显式查询工具可列本机目标。
 
 ## 停止和边界
 

@@ -425,7 +425,7 @@ mod tests {
             .is_none());
 
         let query = json!({"text":"Save"});
-        for name in ["find_ui_element", "find_element", "click_text"] {
+        for name in ["find_ui_element", "click_text"] {
             let missing =
                 automation::call(id, &s, &state, name, query.as_object().unwrap()).unwrap();
             assert_eq!(missing["structuredContent"]["found"], false);

@@ -68,6 +68,44 @@ fn request(method: &str, params: Value) -> Value {
 }
 
 #[test]
+fn removed_aliases_never_dispatch_and_canonical_names_reach_the_backend() {
+    let backend = Arc::new(Fake::default());
+    let server = Server::new(backend.clone());
+    for (alias, name, args) in [
+        (
+            "find_element",
+            "find_ui_element",
+            json!({"session":"s","text":"Save"}),
+        ),
+        (
+            "disconnect_session",
+            "disconnect_device",
+            json!({"session":"s"}),
+        ),
+    ] {
+        let invoke = |tool: &str| {
+            server
+                .dispatch(request("tools/call", json!({"name":tool,"arguments":args})))
+                .unwrap()
+        };
+        let before = backend.calls.load(Ordering::Relaxed);
+        let error = invoke(alias);
+        assert_eq!(error["error"]["code"], -32602);
+        assert_eq!(error["error"]["message"], "Unknown tool");
+        assert_eq!(backend.calls.load(Ordering::Relaxed), before);
+        let result = invoke(name);
+        assert_eq!(backend.calls.load(Ordering::Relaxed), before + 1);
+        let data = &result["result"]["structuredContent"];
+        if name == "disconnect_device" {
+            assert_eq!(data["error"]["tool"], name);
+            assert_eq!(data["error"]["message"], "Remote permission denied");
+        } else {
+            assert_eq!(data["tool"], name);
+        }
+    }
+}
+
+#[test]
 fn recording_tools_require_an_explicit_session_and_controller_managed_output() {
     let backend = Arc::new(Fake::default());
     let server = Server::new(backend.clone());
@@ -219,7 +257,7 @@ fn automation_tools_validate_targets_and_read_only_annotations() {
     }
     assert_eq!(backend.calls.load(Ordering::Relaxed), 0);
     let tools = catalog::tools();
-    assert_eq!(tools.len(), if cfg!(feature = "local") { 83 } else { 79 });
+    assert_eq!(tools.len(), if cfg!(feature = "local") { 81 } else { 78 });
     for tool in tools
         .iter()
         .filter(|t| rustdesk_agent_mcp::automation::is_tool(t["name"].as_str().unwrap()))

@@ -267,12 +267,6 @@ impl Backend for DesktopBackend {
                 return Err("Local control requires a separate local credential".into());
             }
         }
-        #[cfg(feature = "mcp-local")]
-        let name = if name == "disconnect_session" {
-            "disconnect_device"
-        } else {
-            name
-        };
         Self::remote(context.budget(), name, args)
     }
 
