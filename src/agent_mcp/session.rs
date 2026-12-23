@@ -9,10 +9,6 @@ use hbb_common::{
     message_proto::*,
     rendezvous_proto::ConnType,
 };
-use std::sync::atomic::{AtomicI32, Ordering};
-
-static NEXT_JOB: AtomicI32 = AtomicI32::new(1_000_000_000);
-
 pub(super) fn allowed(peer: &str) -> bool {
     let policy = LocalConfig::get_option("agent-mcp-devices");
     policy.trim().is_empty() || policy.split(',').any(|id| id.trim() == peer)
@@ -327,8 +323,6 @@ pub(super) fn call(
                     result["queued"] = json!(true);
                     return Ok(success(result));
                 }
-            } else if name.starts_with("file_") {
-                return file(s, state, name, args);
             } else {
                 return Err("Unsupported tool".into());
             }
@@ -424,146 +418,6 @@ pub(super) fn terminal_output(state: &SessionState, args: &Map<String, Value>) -
     Ok(success(
         json!({"ready":terminal.phase == "ready","state":terminal.phase,"generation":terminal.generation,"details":terminal.details,"text":String::from_utf8_lossy(&bytes),
         "data_base64":STANDARD.encode(&bytes),"next_cursor":next,"truncated":truncated}),
-    ))
-}
-
-fn file(
-    s: &FlutterSession,
-    state: &SessionState,
-    name: &str,
-    args: &Map<String, Value>,
-) -> ToolResult {
-    if !s.is_file_transfer() || !*s.server_file_transfer_enabled.read().unwrap() {
-        return Err(
-            "An authenticated file-transfer session with file permission is required".into(),
-        );
-    }
-    let cursor = state.events.cursor();
-    if name == "file_directory" {
-        let directory = state.directory.lock().unwrap();
-        let directory = directory
-            .as_ref()
-            .ok_or("No remote directory listing received; call file_list first")?;
-        if let Some(error) = directory.get("error").and_then(Value::as_str) {
-            return Err(error.into());
-        }
-        let entries = directory
-            .get("entries")
-            .and_then(Value::as_array)
-            .ok_or("Invalid directory listing")?;
-        let offset = number(args, "offset", 0) as usize;
-        if offset > entries.len() {
-            return Err("Directory offset is out of range".into());
-        }
-        let end = (offset + number(args, "limit", 100) as usize).min(entries.len());
-        return Ok(success(
-            json!({"path":directory["path"],"id":directory["id"],
-            "entries":entries[offset..end],"total":entries.len(),"next_offset":if end < entries.len(){Some(end)}else{None}}),
-        ));
-    }
-    if name == "file_list" {
-        *state.directory.lock().unwrap() = None;
-        let mut action = FileAction::new();
-        action.set_read_dir(ReadDir {
-            path: string(args, "path")?.into(),
-            include_hidden: flag(args, "include_hidden"),
-            ..Default::default()
-        });
-        let mut msg = Message::new();
-        msg.set_file_action(action);
-        send(s, Data::Message(msg))?;
-        return Ok(success(
-            json!({"queued":true,"after_cursor":cursor,"event_type":"file_dir"}),
-        ));
-    }
-    let existing = matches!(name, "file_cancel_job" | "file_confirm_override");
-    let job = if existing {
-        let job = number(args, "job_id", 0) as i32;
-        if !state.jobs.lock().unwrap().contains(&job) {
-            return Err("Unknown MCP file job".into());
-        }
-        job
-    } else {
-        if state.jobs.lock().unwrap().len() >= 256 {
-            return Err(
-                "Maximum 256 retained MCP file jobs; reconnect to start a new batch".into(),
-            );
-        }
-        NEXT_JOB
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
-            .map_err(|_| "File job IDs exhausted")?
-    };
-    let path = || string(args, "path").map(str::to_owned);
-    let data = match name {
-        "file_transfer" => Data::SendFiles((
-            job,
-            hbb_common::fs::JobType::Generic,
-            string(args, "source")?.into(),
-            string(args, "destination")?.into(),
-            0,
-            flag(args, "include_hidden"),
-            string(args, "direction")? == "download",
-        )),
-        "file_create_directory" => Data::CreateDir((job, path()?, true)),
-        "file_rename" => {
-            let new_name = string(args, "new_name")?;
-            if new_name.is_empty()
-                || new_name == "."
-                || new_name == ".."
-                || new_name.contains(['/', '\\', '\0'])
-            {
-                return Err("new_name must be a basename".into());
-            }
-            Data::RenameFile((job, path()?, new_name.into(), true))
-        }
-        "file_remove" => {
-            if !flag(args, "confirm") {
-                return Err("Explicit confirmation required".into());
-            }
-            Data::RemoveFile((job, path()?, 0, true))
-        }
-        "file_cancel_job" => Data::CancelJob(job),
-        "file_confirm_override" => {
-            let file = number(args, "file_num", 0) as i32;
-            if state.overwrites.lock().unwrap().get(&(job, file)) != Some(&flag(args, "is_upload"))
-            {
-                return Err("No matching pending overwrite prompt for this MCP job".into());
-            }
-            Data::SetConfirmOverrideFile((
-                job,
-                file,
-                flag(args, "overwrite"),
-                false,
-                flag(args, "is_upload"),
-            ))
-        }
-        _ => return Err("Unknown file operation".into()),
-    };
-    state.jobs.lock().unwrap().insert(job);
-    if let Err(e) = send(s, data) {
-        if !existing {
-            state.jobs.lock().unwrap().remove(&job);
-        }
-        return Err(e);
-    }
-    if name == "file_confirm_override" {
-        state
-            .overwrites
-            .lock()
-            .unwrap()
-            .remove(&(job, number(args, "file_num", 0) as i32));
-    } else if name == "file_cancel_job" {
-        state
-            .overwrites
-            .lock()
-            .unwrap()
-            .retain(|(id, _), _| *id != job);
-    }
-    state
-        .events
-        .push("tool_queued", json!({"tool":name,"job_id":job}));
-    Ok(success(
-        json!({"queued":true,"job_id":job,"after_cursor":cursor}),
     ))
 }
 

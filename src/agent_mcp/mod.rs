@@ -382,7 +382,7 @@ impl Backend for DesktopBackend {
         if name.starts_with("mouse_") || name.starts_with("keyboard_") {
             return desktop::input(&s, &state, name, args);
         }
-        if matches!(name, "file_list" | "file_directory" | "file_transfer") {
+        if name.starts_with("file_") {
             return files::call(id, &s, &state, name, args);
         }
         session::call(id, &s, &state, name, args)
