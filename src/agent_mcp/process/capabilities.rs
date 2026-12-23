@@ -24,8 +24,20 @@ fn executable_hash() -> Result<String, String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-pub(super) fn observe() -> Value {
+pub(super) fn observe_runtime_identity() -> (Value, Option<String>) {
     let hash = executable_hash();
+    let identity = json!({
+        "protocol":rustdesk_agent_mcp::process::WIRE_VERSION,
+        "package_version":env!("CARGO_PKG_VERSION"),
+        "build_commit":option_env!("RUSTDESK_MCP_BUILD_COMMIT"),
+        "executable_sha256":hash.as_ref().ok(),
+        "executable_hash_scope":"on-disk current_exe file at this observation; loaded image is not attested"
+    });
+    (identity, hash.err())
+}
+
+pub(super) fn observe() -> Value {
+    let (mut report, hash_error) = observe_runtime_identity();
     let mut operations: Vec<_> = rustdesk_agent_mcp::catalog::peer_tools().cloned().collect();
     if !cfg!(windows) {
         operations.retain(|tool| tool["name"] != "reconcile_process");
@@ -43,12 +55,20 @@ pub(super) fn observe() -> Value {
             }
         }
     }
-    json!({"negotiated":true,"protocol":rustdesk_agent_mcp::process::WIRE_VERSION,
-        "capability_revision":1,"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
-        "package_version":env!("CARGO_PKG_VERSION"),"build_commit":option_env!("RUSTDESK_MCP_BUILD_COMMIT"),
-        "executable_sha256":hash.as_ref().ok(),"executable_hash_error":hash.as_ref().err(),
-        "executable_hash_scope":"on-disk current_exe file at this observation; loaded image is not attested",
-        "build_commit_source":"optional compile-time RUSTDESK_MCP_BUILD_COMMIT; null means unavailable",
-        "receipts":true,"max_wire_bytes":rustdesk_agent_mcp::process::MAX_WIRE_BYTES,
-        "operations":operations,"unknown_reconciliation":if cfg!(windows) {"process_identity_and_named_job"} else {"unavailable"}})
+    report["negotiated"] = json!(true);
+    report["capability_revision"] = json!(1);
+    report["os"] = json!(std::env::consts::OS);
+    report["arch"] = json!(std::env::consts::ARCH);
+    report["executable_hash_error"] = json!(hash_error);
+    report["build_commit_source"] =
+        json!("optional compile-time RUSTDESK_MCP_BUILD_COMMIT; null means unavailable");
+    report["receipts"] = json!(true);
+    report["max_wire_bytes"] = json!(rustdesk_agent_mcp::process::MAX_WIRE_BYTES);
+    report["operations"] = Value::Array(operations);
+    report["unknown_reconciliation"] = json!(if cfg!(windows) {
+        "process_identity_and_named_job"
+    } else {
+        "unavailable"
+    });
+    report
 }

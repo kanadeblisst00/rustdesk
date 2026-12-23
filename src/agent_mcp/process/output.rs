@@ -96,3 +96,35 @@ mod tests {
         }
     }
 }
+
+pub(super) fn tail_window(bytes: &[u8], base: u64, lines: Option<u64>) -> (&[u8], u64, bool) {
+    let Some(lines) = lines else {
+        return (bytes, base, false);
+    };
+    let end = bytes
+        .len()
+        .saturating_sub(usize::from(bytes.ends_with(b"\n")));
+    let start = bytes[..end]
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, byte)| **byte == b'\n')
+        .nth(lines.saturating_sub(1) as usize)
+        .map_or(0, |(index, _)| index + 1);
+    (&bytes[start..], base + start as u64, base > 0 && start == 0)
+}
+
+#[test]
+fn tail_window_preserves_original_byte_offsets() {
+    assert_eq!(
+        tail_window(b"a\r\nb\r\n", 2, Some(1)),
+        (&b"b\r\n"[..], 5, false)
+    );
+    assert_eq!(tail_window(b"a\n\n", 0, Some(1)), (&b"\n"[..], 2, false));
+    assert_eq!(
+        tail_window(b"\x80\nb", 4, Some(2)),
+        (&b"\x80\nb"[..], 4, true)
+    );
+    assert_eq!(tail_window(b"b", 4, None), (&b"b"[..], 4, false));
+    assert_eq!(tail_window(b"", 0, Some(1)), (&b""[..], 0, false));
+}

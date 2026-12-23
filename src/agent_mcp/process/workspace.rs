@@ -11,12 +11,7 @@ use std::{
 pub(super) const DIRECTORY: &str = ".workspaces";
 
 fn workspace(root: &Path, id: &str) -> Result<PathBuf, String> {
-    if id.is_empty()
-        || id.len() > 64
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
+    if !rustdesk_agent_mcp::process::valid_id(id) {
         return Err("Invalid workspace_id".into());
     }
     super::workspace_location::resolve(&root.join(DIRECTORY).join(id))

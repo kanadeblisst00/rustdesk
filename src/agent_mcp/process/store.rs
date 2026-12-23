@@ -21,32 +21,25 @@ pub(super) fn read_json(path: &Path) -> Result<Value, String> {
     serde_json::from_reader(file).map_err(|e| format!("Invalid job record: {e}"))
 }
 
+enum RecordPolicy {
+    Standard,
+    JobRecord,
+}
+
 pub(super) fn write_json(path: &Path, value: &Value) -> Result<(), String> {
-    let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temporary).map_err(|e| e.to_string())?;
-    let result = (|| {
-        let data = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-        file.write_all(&data).map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
-        drop(file);
-        super::platform::replace(&temporary, path)
-    })();
-    if result.is_err() {
-        if let Err(e) = fs::remove_file(&temporary) {
-            hbb_common::log::debug!("Remove incomplete job record: {e}");
-        }
-    }
-    result
+    write_record_atomic(path, value, RecordPolicy::Standard)
+        .map_err(super::diagnostics::Failure::into_message)
 }
 
 pub(super) fn write_json_detailed(path: &Path, value: &Value) -> Result<(), super::diagnostics::Failure> {
+    write_record_atomic(path, value, RecordPolicy::JobRecord)
+}
+
+fn write_record_atomic(
+    path: &Path,
+    value: &Value,
+    policy: RecordPolicy,
+) -> Result<(), super::diagnostics::Failure> {
     use super::diagnostics::Failure;
     let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     let mut options = OpenOptions::new();
@@ -62,6 +55,10 @@ pub(super) fn write_json_detailed(path: &Path, value: &Value) -> Result<(), supe
         file.write_all(&data).map_err(|e| Failure::io("write_job_record", e).target(temporary.display()))?;
         file.sync_all().map_err(|e| Failure::io("sync_job_record", e).target(temporary.display()))?;
         drop(file);
+        if matches!(policy, RecordPolicy::Standard) {
+            return super::platform::replace(&temporary, path)
+                .map_err(|e| Failure::message("replace_record", e).target(path.display()));
+        }
         #[cfg(windows)]
         return super::platform::replace_job_record(&temporary, path);
         #[cfg(not(windows))]
@@ -98,6 +95,15 @@ pub(super) fn private_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn durable_fields(args: &Value) -> Result<Value, String> {
+    let mut spec = args.clone();
+    let fields = spec.as_object_mut().ok_or("Invalid arguments")?;
+    // Transport and observation options cannot change a job or bundle's identity.
+    fields.remove("session");
+    fields.remove("wait_ms");
+    Ok(spec)
+}
+
 pub(super) fn terminal(state: &Value) -> bool {
     matches!(
         state["state"].as_str(),
@@ -118,12 +124,7 @@ impl Store {
     }
 
     pub fn directory(&self, id: &str) -> Result<PathBuf, String> {
-        if id.is_empty()
-            || id.len() > 64
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
+        if !rustdesk_agent_mcp::process::valid_id(id) {
             return Err("Invalid job_id".into());
         }
         let mut path = self.root.join(id);
@@ -150,6 +151,8 @@ impl Store {
     }
 
     pub fn status(&self, id: &str) -> Result<Value, String> {
+        #[cfg(test)]
+        super::tests::STATUS_READS.with(|count| count.set(count.get() + 1));
         let dir = self.directory(id)?;
         let archived = dir.parent() != Some(self.root.as_path());
         let mut state = if dir.join("result.json").try_exists().map_err(|e| e.to_string())? {
@@ -244,11 +247,7 @@ impl Store {
     ) -> Result<Value, String> {
         let id = arguments["job_id"].as_str().ok_or("Missing job_id")?;
         let dir = self.directory(id)?;
-        let mut spec = arguments.clone();
-        let fields = spec.as_object_mut().ok_or("Invalid arguments")?;
-        fields.remove("session");
-        // Observation time is not part of the durable command identity.
-        fields.remove("wait_ms");
+        let spec = durable_fields(arguments)?;
         if dir.exists() {
             if read_json(&dir.join("request.json"))? != spec {
                 return Err(
@@ -370,79 +369,87 @@ impl Store {
                 fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
                 Ok(json!({"job_id":id,"removed":true}))
             }
-            "read_process_output" => {
-                let stream = args["stream"].as_str().ok_or("Missing stream")?;
-                if !matches!(stream, "stdout" | "stderr" | "setup") {
-                    return Err("Invalid stream".into());
-                }
-                if state["log_limit_policy"] == "head_tail"
-                    && dir.join(format!("{stream}.tail")).try_exists().map_err(|e| e.to_string())? {
-                    return super::head_tail::read(&dir, &state, args);
-                }
-                let mut offset = args["offset"].as_u64().unwrap_or(0);
-                let size = args["max_bytes"].as_u64().unwrap_or(65536).clamp(1, 65536);
-                let mut file = match File::open(dir.join(format!("{stream}.log"))) {
-                    Ok(file) => Some(file),
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::NotFound
-                            && state[format!("{stream}_bytes")] == 0 =>
-                    {
-                        None
-                    }
-                    Err(e) => return Err(e.to_string()),
-                };
-                let mut data = Vec::new();
-                if let Some(file) = file.as_mut() {
-                    if args["tail_lines"].is_u64() {
-                        offset = file
-                            .metadata()
-                            .map_err(|e| e.to_string())?
-                            .len()
-                            .saturating_sub(size);
-                    }
-                    if offset > file.metadata().map_err(|e| e.to_string())?.len() {
-                        return Err("Offset is beyond current output".into());
-                    }
-                    file.seek(SeekFrom::Start(offset))
-                        .map_err(|e| e.to_string())?;
-                    file.take(size)
-                        .read_to_end(&mut data)
-                        .map_err(|e| e.to_string())?;
-                } else if offset != 0 {
-                    return Err("Offset is beyond current output".into());
-                }
-                let mut truncated_start = false;
-                if let Some(lines) = args["tail_lines"].as_u64() {
-                    let end = data
-                        .len()
-                        .saturating_sub(usize::from(data.ends_with(b"\n")));
-                    let start = data[..end]
-                        .iter()
-                        .enumerate()
-                        .rev()
-                        .filter(|(_, byte)| **byte == b'\n')
-                        .nth(lines.saturating_sub(1) as usize)
-                        .map(|(index, _)| index + 1)
-                        .unwrap_or(0);
-                    truncated_start = offset > 0 && start == 0;
-                    data.drain(..start);
-                    offset += start as u64;
-                }
-                let next = offset + data.len() as u64;
-                let mut result =
-                    super::output::decode(&data, args["encoding"].as_str().unwrap_or("auto"));
-                super::output::provenance(&mut result,args,&state["producer_encoding_hint"]);
-                super::presentation::log_page(&mut result, args, &data);
-                result["truncated_start"] = json!(truncated_start);
-                result["logs_truncated"] = state["logs_truncated"].clone();
-                result["retained_ranges"] = json!([[0,state[format!("{stream}_bytes")]]]);
-                result["total_bytes"] = state[format!("{stream}_bytes")].clone();
-                result["total_bytes_scope"] = json!("retained_log_file; bytes discarded by truncate or retain_logs:false are not counted");
-                let fields = result.as_object_mut().ok_or("Invalid output metadata")?;
-                fields.extend(json!({"job_id":id,"stream":stream,"offset":offset,"next_offset":next,"complete":terminal(&state),"eof":terminal(&state) && next >= state[format!("{stream}_bytes")].as_u64().unwrap_or(0)}).as_object().ok_or("Invalid log metadata")?.clone());
-                Ok(result)
-            }
+            "read_process_output" => read_log_page(&dir, &state, args),
             _ => Err("Unknown process operation".into()),
         }
+    }
+}
+
+pub(super) fn read_log_page(dir: &Path, state: &Value, args: &Value) -> Result<Value, String> {
+    let id = args["job_id"].as_str().ok_or("Missing job_id")?;
+    let stream = args["stream"].as_str().ok_or("Missing stream")?;
+    if !matches!(stream, "stdout" | "stderr" | "setup") {
+        return Err("Invalid stream".into());
+    }
+    if state["job_id"] != id {
+        return Err("Unexpected job identity".into());
+    }
+    if state["log_limit_policy"] == "head_tail"
+        && state[format!("{stream}_retained_ranges")].is_array()
+    {
+        return super::head_tail::read(dir, state, args);
+    }
+    let size = args["max_bytes"].as_u64().unwrap_or(65536).clamp(1, 65536);
+    let total = state[format!("{stream}_bytes")]
+        .as_u64()
+        .ok_or("Missing log size")?;
+    let offset = if args["tail_lines"].is_u64() {
+        total.saturating_sub(size)
+    } else {
+        args["offset"].as_u64().unwrap_or(0)
+    };
+    if offset > total {
+        return Err("Offset is beyond current output".into());
+    }
+    // A growing stream belongs to the next observation beyond this bound.
+    let path = dir.join(format!("{stream}.log"));
+    let mut data = Vec::new();
+    match File::open(&path) {
+        Ok(mut file) => {
+            let meta = file.metadata().map_err(|e| e.to_string())?;
+            file.seek(SeekFrom::Start(offset))
+                .map_err(|e| e.to_string())?;
+            let count = size.min(total - offset);
+            file.take(count)
+                .read_to_end(&mut data)
+                .map_err(|e| e.to_string())?;
+            let current = fs::metadata(&path).map_err(|e| e.to_string())?;
+            if !same_file(&meta, &current)
+                || meta.len() < total
+                || current.len() < meta.len()
+                || data.len() as u64 != count
+                || (terminal(state) && current.len() != total)
+            {
+                return Err("Log changed while reading output".into());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && total == 0 => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    let (data, offset, truncated_start) =
+        super::output::tail_window(&data, offset, args["tail_lines"].as_u64());
+    let next = offset + data.len() as u64;
+    let mut result = super::output::decode(data, args["encoding"].as_str().unwrap_or("auto"));
+    super::output::provenance(&mut result, args, &state["producer_encoding_hint"]);
+    super::presentation::log_page(&mut result, args, data);
+    result["truncated_start"] = json!(truncated_start);
+    result["logs_truncated"] = state["logs_truncated"].clone();
+    result["retained_ranges"] = json!([[0,state[format!("{stream}_bytes")]]]);
+    result["total_bytes"] = state[format!("{stream}_bytes")].clone();
+    result["total_bytes_scope"] = json!("retained_log_file; bytes discarded by truncate or retain_logs:false are not counted");
+    let fields = result.as_object_mut().ok_or("Invalid output metadata")?;
+    fields.extend(json!({"job_id":id,"stream":stream,"offset":offset,"next_offset":next,"complete":terminal(state),"eof":terminal(state) && next == total}).as_object().ok_or("Invalid log metadata")?.clone());
+    Ok(result)
+}
+
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (a.dev(), a.ino()) == (b.dev(), b.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        matches!((a.created(), b.created()), (Ok(first), Ok(second)) if first == second)
     }
 }

@@ -44,10 +44,7 @@ fn filename(path: &Value, folder: &str) -> Result<String, String> {
 }
 
 fn digest(args: &Value) -> Result<String, String> {
-    let mut spec = args.clone();
-    let fields = spec.as_object_mut().ok_or("Invalid bundle")?;
-    fields.remove("session");
-    fields.remove("wait_ms");
+    let spec = super::store::durable_fields(args).map_err(|_| "Invalid bundle")?;
     Ok(format!("{:x}", Sha256::digest(spec.to_string())))
 }
 

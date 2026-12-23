@@ -91,10 +91,7 @@ pub(super) fn run(dir: &Path) -> Result<(), String> {
         return Err("Job is already terminal".into());
     }
     state["worker_pid"] = json!(std::process::id());
-    let runtime = super::capabilities::observe();
-    state["worker_runtime"] = json!({"protocol":runtime["protocol"],"package_version":runtime["package_version"],
-        "build_commit":runtime["build_commit"],"executable_sha256":runtime["executable_sha256"],
-        "executable_hash_scope":runtime["executable_hash_scope"]});
+    state["worker_runtime"] = super::capabilities::observe_runtime_identity().0;
     if let Err(error) = super::reconcile::worker_identity(&mut state) {
         super::diagnostics::Failure::message("read_worker_identity", error.clone())
             .warn(&mut state, "recovery_identity");
@@ -139,10 +136,9 @@ pub(super) fn run(dir: &Path) -> Result<(), String> {
 }
 
 fn execute(dir: &Path, state: &mut serde_json::Value) -> Result<(), String> {
-    let mut spec = store::read_json(&dir.join("request.json"))?;
+    let spec = store::read_json(&dir.join("request.json"))?;
     state["producer_encoding_hint"] = json!(spec["producer_encoding_hint"].as_str().unwrap_or("unknown"));
-    spec["session"] = json!("worker");
-    rustdesk_agent_mcp::process::validate("run_process", &spec)?;
+    rustdesk_agent_mcp::process::validate_command_spec(&spec)?;
     let stdout = File::create(dir.join("stdout.log")).map_err(|e| e.to_string())?;
     let stderr = File::create(dir.join("stderr.log")).map_err(|e| e.to_string())?;
     if dir.join("cancel.json").exists() {

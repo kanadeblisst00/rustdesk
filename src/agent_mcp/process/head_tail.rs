@@ -110,7 +110,12 @@ pub(super) fn read(dir: &Path, state: &Value, args: &Value) -> Result<Value, Str
     }
     let total = header["total_bytes"].as_u64().ok_or("Missing total")?;
     let prefix = header["prefix_bytes"].as_u64().ok_or("Missing prefix")?;
-    let tail_offset = header["tail_offset"].as_u64().ok_or("Missing tail offset")?;
+    let tail_offset = header["tail_offset"]
+        .as_u64()
+        .ok_or("Missing tail offset")?;
+    if state[format!("{stream}_retained_ranges")] != json!([[0, prefix], [tail_offset, total]]) {
+        return Err("Log tail changed since observation".into());
+    }
     let size = args["max_bytes"].as_u64().unwrap_or(65536).clamp(1,65536);
     let requested = args["offset"].as_u64().unwrap_or(0);
     let tail_lines = args["tail_lines"].is_u64();
@@ -127,9 +132,12 @@ pub(super) fn read(dir: &Path, state: &Value, args: &Value) -> Result<Value, Str
     let mut data = Vec::new();
     if offset < prefix {
         let mut file = File::open(dir.join(format!("{stream}.log"))).map_err(|e| e.to_string())?;
-        file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
-        file.take(size.min(prefix-offset)).read_to_end(&mut data).map_err(|e| e.to_string())?;
-        if tail_lines && data.len() as u64 != size.min(prefix-offset) {
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| e.to_string())?;
+        file.take(size.min(prefix - offset))
+            .read_to_end(&mut data)
+            .map_err(|e| e.to_string())?;
+        if data.len() as u64 != size.min(prefix - offset) {
             return Err("Log prefix changed while reading the tail window".into());
         }
         if tail_lines && data.len() < size as usize && offset + data.len() as u64 >= tail_offset {
@@ -141,19 +149,12 @@ pub(super) fn read(dir: &Path, state: &Value, args: &Value) -> Result<Value, Str
         let start = offset.saturating_sub(tail_offset) as usize;
         data.extend_from_slice(&tail[start..(start + size as usize).min(tail.len())]);
     }
-    let mut truncated_start = false;
-    if let Some(lines) = args["tail_lines"].as_u64() {
-        let end = data.len().saturating_sub(usize::from(data.ends_with(b"\n")));
-        let start = data[..end].iter().enumerate().rev().filter(|(_,byte)| **byte == b'\n')
-            .nth(lines.saturating_sub(1) as usize).map(|(index,_)| index+1).unwrap_or(0);
-        truncated_start = offset > 0 && start == 0;
-        data.drain(..start);
-        offset += start as u64;
-    }
+    let (data, offset, truncated_start) =
+        super::output::tail_window(&data, offset, args["tail_lines"].as_u64());
     let next = offset + data.len() as u64;
-    let mut result = super::output::decode(&data, args["encoding"].as_str().unwrap_or("auto"));
+    let mut result = super::output::decode(data, args["encoding"].as_str().unwrap_or("auto"));
     super::output::provenance(&mut result,args,&state["producer_encoding_hint"]);
-    super::presentation::log_page(&mut result, args, &data);
+    super::presentation::log_page(&mut result, args, data);
     for (key,value) in json!({"job_id":args["job_id"],"stream":stream,"offset":offset,"next_offset":next,
         "total_bytes":total,"total_bytes_scope":"original_stream","retained_ranges":[[0,prefix],[tail_offset,total]],"gap":gap,
         "logs_truncated":tail_offset > prefix,"truncated_start":truncated_start,

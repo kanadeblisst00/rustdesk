@@ -61,6 +61,63 @@ fn spec(id: &str) -> Value {
     json!({"session":"test","job_id":id,"executable":"test-command","cwd":std::env::temp_dir()})
 }
 
+thread_local! {
+    pub(super) static STATUS_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn durable_command_has_no_session_or_wait_and_keeps_validation() {
+    let mut request = spec("durable");
+    request["wait_ms"] = json!(500);
+    let mut command = store::durable_fields(&request).unwrap();
+    model::validate_command_spec(&command).unwrap();
+    for field in ["wait_ms", "session"] {
+        command[field] = request[field].clone();
+        assert!(model::validate_command_spec(&command).is_err());
+        command.as_object_mut().unwrap().remove(field);
+    }
+    command["job_id"] = json!("../outside");
+    assert!(model::validate_command_spec(&command).is_err());
+}
+
+#[test]
+fn observed_log_limits_growth_and_rejects_shrinking_files() {
+    let temp = Temp::new();
+    let store = temp.store();
+    store.create(&spec("growing"), |_| Ok(())).unwrap();
+    let dir = store.directory("growing").unwrap();
+    let path = dir.join("stdout.log");
+    std::fs::write(&path, b"abc").unwrap();
+    let job = store.status("growing").unwrap();
+    let query = json!({"job_id":"growing","stream":"stdout"});
+    std::fs::write(&path, b"abcdef").unwrap();
+    let page = store::read_log_page(&dir, &job, &query).unwrap();
+    assert_eq!(page["text"], "abc");
+    assert_eq!(page["next_offset"], 3);
+    assert_eq!(page["eof"], false);
+    assert_eq!(
+        store.call("read_process_output", &query).unwrap()["text"],
+        "abcdef"
+    );
+    std::fs::write(&path, b"a").unwrap();
+    assert!(store::read_log_page(&dir, &job, &query).is_err());
+}
+
+#[test]
+fn atomic_record_replacement_cleans_only_its_temporary() {
+    let temp = Temp::new();
+    let store = temp.store();
+    let target = store.root.join("occupied");
+    std::fs::create_dir(&target).unwrap();
+    let other = store.root.join("other.tmp");
+    std::fs::write(&other, b"keep").unwrap();
+    assert!(store::write_json(&target, &json!({})).is_err());
+    assert!(store::write_json_detailed(&target, &json!({})).is_err());
+    assert_eq!(std::fs::read_dir(&store.root).unwrap().count(), 2);
+    assert_eq!(std::fs::read(&other).unwrap(), b"keep");
+    assert!(target.is_dir());
+}
+
 #[test]
 fn head_tail_keeps_final_errors_and_reports_the_missing_byte_range() {
     use std::{io::Cursor, sync::{Arc, atomic::AtomicBool}};
@@ -1264,7 +1321,12 @@ fn wait_on_start_preserves_job_identity_and_never_cancels_or_relaunches() {
     request["wait_ms"] = json!(15000);
     let job = store.create(&request, |_| panic!("job relaunched")).unwrap();
     assert_eq!(wait::after_start(&store, job.clone(), 0).unwrap(), job);
+    STATUS_READS.with(|count| count.set(0));
     let completed = wait::after_start(&store, job, 15000).unwrap();
+    STATUS_READS.with(|count| assert_eq!(count.get(), 0));
+    let page = wait::call(&store, &json!({"job_id":"short","compact":true})).unwrap();
+    STATUS_READS.with(|count| assert_eq!(count.get(), 1));
+    assert_eq!(page["output"], completed["output"]);
     assert_eq!(completed["exit_code"], 42);
     assert_eq!(completed["success"], false);
     assert_eq!(completed["output"]["stdout"]["text"], "short result");

@@ -14,8 +14,8 @@ pub(super) fn after_start(store: &Store, mut job: Value, wait_ms: u64) -> Result
         job = store.status(&id)?;
     }
     if store::terminal(&job) {
-        match call(store, &json!({"job_id":id,"timeout_ms":0,"compact":true})) {
-            Ok(mut page) => job["output"] = page["output"].take(),
+        match collect_output(store, &job, &json!({"compact":true})) {
+            Ok(output) => job["output"] = output,
             Err(error) => job["output_error"] = json!(error),
         }
     }
@@ -57,6 +57,15 @@ pub(super) fn call(store: &Store, args: &Value) -> Result<Value, String> {
         );
         job = store.status(id)?;
     };
+    let output = collect_output(store, &job, args)?;
+    Ok(
+        json!({"job":job,"event":event,"waited_ms":started.elapsed().as_millis() as u64,"output":output}),
+    )
+}
+
+fn collect_output(store: &Store, job: &Value, args: &Value) -> Result<Value, String> {
+    let id = job["job_id"].as_str().ok_or("Missing job_id")?;
+    let dir = store.directory(id)?;
     let mut output = json!({});
     for stream in ["stdout", "stderr", "setup"] {
         let mut query = json!({
@@ -71,9 +80,7 @@ pub(super) fn call(store: &Store, args: &Value) -> Result<Value, String> {
             query.as_object_mut().ok_or("Invalid output query")?.remove("offset");
             query["tail_lines"] = lines.clone();
         }
-        output[stream] = store.call("read_process_output", &query)?;
+        output[stream] = store::read_log_page(&dir, job, &query)?;
     }
-    Ok(
-        json!({"job":job,"event":event,"waited_ms":started.elapsed().as_millis() as u64,"output":output}),
-    )
+    Ok(output)
 }

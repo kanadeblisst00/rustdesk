@@ -4,6 +4,13 @@ use serde_json::{json, Value};
 pub(super) struct Failure(Value);
 
 impl Failure {
+    pub fn into_message(self) -> String {
+        self.0["message"]
+            .as_str()
+            .unwrap_or("Unknown failure")
+            .to_owned()
+    }
+
     pub fn target(mut self, target: impl ToString) -> Self {
         self.0["target"] = json!(target.to_string());
         self

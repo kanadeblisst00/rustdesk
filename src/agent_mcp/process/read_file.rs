@@ -41,21 +41,14 @@ pub(super) fn call(args: &Value) -> Result<Value, String> {
     file.seek(SeekFrom::Start(offset)).map_err(|e| file_error(path, "seek", e))?;
     let mut bytes = Vec::new();
     file.take(limit).read_to_end(&mut bytes).map_err(|e| file_error(path, "read", e))?;
-    let mut truncated_start = false;
-    if let Some(lines) = args["tail_lines"].as_u64() {
-        let end = bytes.len().saturating_sub(usize::from(bytes.ends_with(b"\n")));
-        let start = bytes[..end].iter().enumerate().rev().filter(|(_, b)| **b == b'\n')
-            .nth(lines.saturating_sub(1) as usize).map(|(i, _)| i + 1).unwrap_or(0);
-        truncated_start = offset > 0 && start == 0;
-        bytes.drain(..start);
-        offset += start as u64;
-    }
+    let (bytes, offset, truncated_start) =
+        super::output::tail_window(&bytes, offset, args["tail_lines"].as_u64());
     let next = offset + bytes.len() as u64;
-    let mut result = super::output::decode(&bytes, args["encoding"].as_str().unwrap_or("auto"));
+    let mut result = super::output::decode(bytes, args["encoding"].as_str().unwrap_or("auto"));
     super::output::provenance(&mut result,args,&Value::Null);
     super::presentation::annotate(&mut result);
     if args["include_base64"] != false || !result["text"].is_string() {
-        result["data_base64"] = json!(STANDARD.encode(&bytes));
+        result["data_base64"] = json!(STANDARD.encode(bytes));
     }
     result["exists"] = json!(true);
     result["path"] = json!(path);

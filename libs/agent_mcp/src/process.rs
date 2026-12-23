@@ -46,10 +46,15 @@ pub(crate) fn session_tool(
 }
 
 pub(crate) fn command_properties() -> Map<String, Value> {
+    let mut properties = command_spec_properties();
+    properties.insert("wait_ms".into(),json!({"type":"integer","minimum":0,"maximum":15000,"default":0,"description":"Wait after launch for completion. Returns the same job_id on expiry without cancellation. A completed job includes up to 16 KiB per stream. Changing wait_ms never starts a second command."}));
+    properties
+}
+
+fn command_spec_properties() -> Map<String, Value> {
     let id = id_schema();
     let mut properties = json!({"job_id":id,"executable":{"type":"string","minLength":1,"maxLength":32768},"args":{"type":"array","maxItems":256,"items":{"type":"string","maxLength":32768}},"cwd":{"type":"string","minLength":1,"maxLength":32768},"env":{"type":"array","maxItems":128,"items":{"type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":256},"value":{"type":"string","maxLength":32768}},"required":["name","value"],"additionalProperties":false}},"timeout_ms":{"type":"integer","minimum":100,"maximum":86400000},"max_log_bytes":{"type":"integer","minimum":1024,"maximum":268435456}})
         .as_object().cloned().unwrap_or_default();
-    properties.insert("wait_ms".into(),json!({"type":"integer","minimum":0,"maximum":15000,"default":0,"description":"Wait after launch for completion. Returns the same job_id on expiry without cancellation. A completed job includes up to 16 KiB per stream. Changing wait_ms never starts a second command."}));
     properties.insert("producer_encoding_hint".into(),json!({"type":"string","enum":["unknown","utf-8","oem","cp936","base64"],"description":"Caller-declared producer encoding recorded for diagnosis. Does not change producer bytes or force the read-side decoder; it is not automatic encoding detection."}));
     properties.insert("retain_logs".into(), json!({"type":"boolean","default":true,"description":"False drains stdout/stderr/setup without storing their content. State and request metadata (including args/env) remain for idempotency; remove completed jobs to delete those too. Existing output byte limits and termination policy still apply."}));
     properties.insert("log_limit_policy".into(), json!({"type":"string","enum":["truncate","terminate","head_tail"],"default":"truncate","description":"At max_log_bytes per stream, default truncate keeps the captured prefix and drains/discards further output while the command continues. Status reports logs_truncated independently of exit_code/success. Select head_tail to keep a bounded prefix and rotating tail with original byte offsets, explicit gap/ranges and eof. Explicit terminate kills the process tree and reports log_limit only if the limit triggered termination. Does not change environment_script's separate safety limit."}));
@@ -135,6 +140,25 @@ pub fn is_tool(name: &str) -> bool {
         .is_some_and(|t| matches!(t.route, Route::Process | Route::Workspace))
 }
 
+pub fn valid_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub fn validate_command_spec(spec: &Value) -> Result<(), String> {
+    static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    let schema = SCHEMA.get_or_init(|| {
+        json!({
+            "type":"object","properties":command_spec_properties(),
+            "required":["job_id","executable","cwd"],"additionalProperties":false
+        })
+    });
+    crate::catalog::validate(schema, spec, "arguments")?;
+    validate_semantics("run_process", spec)
+}
+
 pub fn validate_peer_operation(operation: &str, arguments: &Value) -> Result<(), String> {
     if operation != "get_process_capabilities"
         && (!is_tool(operation) || (!cfg!(windows) && operation == "reconcile_process"))
@@ -154,6 +178,10 @@ pub fn validate(operation: &str, arguments: &Value) -> Result<(), String> {
         .filter(|t| matches!(t.route, Route::Process | Route::Workspace | Route::Recovery))
         .ok_or("Unknown process operation")?;
     crate::catalog::validate(&tool.definition["inputSchema"], arguments, "arguments")?;
+    validate_semantics(operation, arguments)
+}
+
+fn validate_semantics(operation: &str, arguments: &Value) -> Result<(), String> {
     if matches!(operation, "read_process_output" | "read_remote_file")
         && arguments.get("tail_lines").is_some()
         && arguments.get("offset").is_some()
@@ -162,24 +190,18 @@ pub fn validate(operation: &str, arguments: &Value) -> Result<(), String> {
     }
     if operation == "remove_processes" {
         for id in arguments["job_ids"].as_array().ok_or("Missing job_ids")? {
-            if !id.as_str().is_some_and(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')) {
+            if !id.as_str().is_some_and(valid_id) {
                 return Err("Invalid job_id in job_ids".into());
             }
         }
     }
     if let Some(id) = arguments.get("workspace_id").and_then(Value::as_str) {
-        if !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
+        if !valid_id(id) {
             return Err("Invalid workspace_id".into());
         }
     }
     if let Some(id) = arguments.get("job_id").and_then(Value::as_str) {
-        if !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
+        if !valid_id(id) {
             return Err("job_id must contain only ASCII letters, digits, _ and -".into());
         }
     }
