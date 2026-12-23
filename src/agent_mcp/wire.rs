@@ -46,9 +46,13 @@ impl Envelope {
     }
 
     pub(super) fn decode(&self, msg: &Message) -> Option<Result<Value, String>> {
-        let field = msg.special_fields.unknown_fields().get(self.field)?;
+        let fields = msg.special_fields.unknown_fields();
+        let field = fields.get(self.field)?;
         Some((|| {
-            if msg.union.is_some() {
+            let mut payloads = fields.iter().filter(|(number, _)| {
+                matches!(*number, automation::WIRE_FIELD | process::WIRE_FIELD)
+            });
+            if msg.union.is_some() || payloads.nth(1).is_some() {
                 return Err(self.mixed.into());
             }
             let UnknownValueRef::LengthDelimited(bytes) = field else {
@@ -101,6 +105,30 @@ mod tests {
         let mut mixed = encode(&value).unwrap();
         mixed.set_key_event(Default::default());
         assert!(decode(&mixed).unwrap().is_err());
+    }
+
+    #[test]
+    fn reject_multiple_mcp_payloads_but_allow_unrelated_extensions() {
+        for envelope in [UIA, PROCESS] {
+            let value = json!({"protocol":envelope.version,"id":"one"});
+            let mut original = envelope.encode(&value).unwrap();
+            original
+                .special_fields
+                .mut_unknown_fields()
+                .add_varint(60000, 1);
+            assert_eq!(envelope.decode(&original).unwrap().unwrap(), value);
+            for extra in [UIA, PROCESS] {
+                let mut mixed = original.clone();
+                let bytes =
+                    serde_json::to_vec(&json!({"protocol":extra.version,"id":"two"})).unwrap();
+                mixed
+                    .special_fields
+                    .mut_unknown_fields()
+                    .add_length_delimited(extra.field, bytes);
+                let parsed = Message::parse_from_bytes(&mixed.write_to_bytes().unwrap()).unwrap();
+                assert!(envelope.decode(&parsed).unwrap().is_err());
+            }
+        }
     }
 
     #[test]
