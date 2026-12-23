@@ -234,7 +234,7 @@ mod tests {
             store::write_json(&job.join("workspace.json"), &metadata).unwrap();
             store::write_json(
                 &job.join("state.json"),
-                &json!({"state":"exited","success":true,"updated_at_ms":store::now()}),
+                &json!({"job_id":"job","state":"exited","success":true,"updated_at_ms":store::now()}),
             )
             .unwrap();
             Self {
@@ -332,7 +332,7 @@ mod tests {
         let job = fixture.store.directory("job").unwrap();
         store::write_json(
             &job.join("state.json"),
-            &json!({"state":"running","updated_at_ms":store::now()}),
+            &json!({"job_id":"job","state":"running","updated_at_ms":store::now()}),
         )
         .unwrap();
         assert!(fixture.publish(&args).is_err());

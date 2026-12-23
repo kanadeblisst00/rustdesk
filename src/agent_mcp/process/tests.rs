@@ -84,6 +84,59 @@ fn durable_command_has_no_session_or_wait_and_keeps_validation() {
 }
 
 #[test]
+fn observed_log_rejects_a_different_job_in_the_state_record() {
+    let temp = Temp::new();
+    let store = temp.store();
+    let mut job = store.create(&spec("first"), |_| Ok(())).unwrap();
+    store.create(&spec("other"), |_| Ok(())).unwrap();
+    for id in ["first", "other"] {
+        std::fs::write(store.directory(id).unwrap().join("stdout.log"), id).unwrap();
+    }
+    job["job_id"] = json!("other");
+    store::write_json(&store.directory("first").unwrap().join("state.json"), &job).unwrap();
+    let result = wait::call(&store, &json!({"job_id":"first","timeout_ms":0}));
+    assert_eq!(result.unwrap_err(), "Unexpected job identity");
+}
+
+#[test]
+fn observed_log_rejects_replacement_before_open() {
+    let temp = Temp::new();
+    let store = temp.store();
+    store.create(&spec("replace"), |_| Ok(())).unwrap();
+    let dir = store.directory("replace").unwrap();
+    let path = dir.join("stdout.log");
+    std::fs::write(&path, b"one").unwrap();
+    let (job, logs) = store.observe("replace").unwrap();
+    std::fs::rename(&path, dir.join("old.log")).unwrap();
+    std::fs::write(&path, b"two").unwrap();
+    let args = json!({"job_id":"replace","stream":"stdout"});
+    let page = store::read_log_page(&logs, &job, &args);
+    assert_eq!(page.unwrap_err(), "Log changed since observation");
+}
+
+#[test]
+fn observed_log_rejects_a_replaced_tail_with_identical_ranges() {
+    use sha2::{Digest, Sha256};
+    let temp = Temp::new();
+    let store = temp.store();
+    let mut request = spec("snapshot");
+    request["log_limit_policy"] = json!("head_tail");
+    store.create(&request, |_| Ok(())).unwrap();
+    let dir = store.directory("snapshot").unwrap();
+    let snapshot = |text: &str| {
+        let header = json!({"version":1,"total_bytes":3,"prefix_bytes":0,"tail_offset":0,
+            "tail_bytes":3,"sha256":format!("{:x}", Sha256::digest(text.as_bytes()))});
+        std::fs::write(dir.join("stdout.tail"), format!("{header}\n{text}")).unwrap();
+    };
+    snapshot("one");
+    let (job, logs) = store.observe("snapshot").unwrap();
+    let query = json!({"job_id":"snapshot","stream":"stdout"});
+    snapshot("two");
+    assert!(store::read_log_page(&logs, &job, &query).is_err());
+    assert_eq!(store.call("read_process_output", &query).unwrap()["text"], "two");
+}
+
+#[test]
 fn observed_log_limits_growth_and_rejects_shrinking_files() {
     let temp = Temp::new();
     let store = temp.store();
@@ -91,10 +144,10 @@ fn observed_log_limits_growth_and_rejects_shrinking_files() {
     let dir = store.directory("growing").unwrap();
     let path = dir.join("stdout.log");
     std::fs::write(&path, b"abc").unwrap();
-    let job = store.status("growing").unwrap();
+    let (job, logs) = store.observe("growing").unwrap();
     let query = json!({"job_id":"growing","stream":"stdout"});
     std::fs::write(&path, b"abcdef").unwrap();
-    let page = store::read_log_page(&dir, &job, &query).unwrap();
+    let page = store::read_log_page(&logs, &job, &query).unwrap();
     assert_eq!(page["text"], "abc");
     assert_eq!(page["next_offset"], 3);
     assert_eq!(page["eof"], false);
@@ -103,7 +156,7 @@ fn observed_log_limits_growth_and_rejects_shrinking_files() {
         "abcdef"
     );
     std::fs::write(&path, b"a").unwrap();
-    assert!(store::read_log_page(&dir, &job, &query).is_err());
+    assert!(store::read_log_page(&logs, &job, &query).is_err());
 }
 
 #[test]

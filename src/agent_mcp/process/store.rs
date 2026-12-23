@@ -151,6 +151,10 @@ impl Store {
     }
 
     pub fn status(&self, id: &str) -> Result<Value, String> {
+        self.observe(id).map(|(job, _)| job)
+    }
+
+    pub(super) fn observe(&self, id: &str) -> Result<(Value, Logs), String> {
         #[cfg(test)]
         super::tests::STATUS_READS.with(|count| count.set(count.get() + 1));
         let dir = self.directory(id)?;
@@ -164,6 +168,9 @@ impl Store {
         } else {
             super::recovery_record::read_state(&dir)?
         };
+        if state["job_id"] != id {
+            return Err("Unexpected job identity".into());
+        }
         state["last_known_state"] = state["state"].clone();
         state["archived"] = json!(archived);
         state["observed_at_ms"] = json!(now());
@@ -175,16 +182,11 @@ impl Store {
             state["state"] = json!("unknown");
             state["error"] = json!("Worker heartbeat is stale; outcome unknown. Inspect the remote machine; do not rerun automatically.");
         }
-        for stream in ["stdout", "stderr", "setup"] {
-            let size = match fs::metadata(dir.join(format!("{stream}.log"))) {
-                Ok(meta) => meta.len(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-                Err(e) => return Err(e.to_string()),
-            };
-            state[format!("{stream}_bytes")] = json!(size);
-            let tail = dir.join(format!("{stream}.tail"));
-            if state["log_limit_policy"] == "head_tail" && tail.try_exists().map_err(|e| e.to_string())? {
-                let bounds = super::head_tail::bounds(&tail)?;
+        let logs = Logs::capture(dir, &state)?;
+        let dir = &logs.dir;
+        for (stream, log) in STREAMS.into_iter().zip(&logs.streams) {
+            state[format!("{stream}_bytes")] = json!(log.file.as_ref().map_or(0, fs::Metadata::len));
+            if let Some(bounds) = &log.tail {
                 state[format!("{stream}_bytes")] = bounds["total_bytes"].clone();
                 state[format!("{stream}_retained_ranges")] = json!([[0,bounds["prefix_bytes"]],
                     [bounds["tail_offset"],bounds["total_bytes"]]]);
@@ -211,7 +213,7 @@ impl Store {
                 });
             }
         }
-        Ok(state)
+        Ok((state, logs))
     }
 
     pub fn list(&self) -> Result<Value, String> {
@@ -324,8 +326,8 @@ impl Store {
             return Ok(json!({"results":results}));
         }
         let id = args["job_id"].as_str().ok_or("Missing job_id")?;
-        let dir = self.directory(id)?;
-        let state = self.status(id)?;
+        let (state, logs) = self.observe(id)?;
+        let dir = &logs.dir;
         match operation {
             "get_process_status" => Ok(state),
             "extend_process_timeout" => {
@@ -369,25 +371,61 @@ impl Store {
                 fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
                 Ok(json!({"job_id":id,"removed":true}))
             }
-            "read_process_output" => read_log_page(&dir, &state, args),
+            "read_process_output" => read_log_page(&logs, &state, args),
             _ => Err("Unknown process operation".into()),
         }
     }
 }
 
-pub(super) fn read_log_page(dir: &Path, state: &Value, args: &Value) -> Result<Value, String> {
+const STREAMS: [&str; 3] = ["stdout", "stderr", "setup"];
+
+#[derive(Default)]
+struct Log {
+    file: Option<fs::Metadata>,
+    tail: Option<Value>,
+}
+
+pub(super) struct Logs {
+    dir: PathBuf,
+    streams: [Log; 3],
+}
+
+impl Logs {
+    pub(super) fn capture(dir: PathBuf, state: &Value) -> Result<Self, String> {
+        let mut streams: [Log; 3] = Default::default();
+        for (stream, log) in STREAMS.into_iter().zip(&mut streams) {
+            log.file = match fs::metadata(dir.join(format!("{stream}.log"))) {
+                Ok(meta) => Some(meta),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.to_string()),
+            };
+            let tail = dir.join(format!("{stream}.tail"));
+            if state["log_limit_policy"] == "head_tail"
+                && tail.try_exists().map_err(|e| e.to_string())?
+            {
+                log.tail = Some(super::head_tail::bounds(&tail)?);
+            }
+        }
+        Ok(Self { dir, streams })
+    }
+}
+
+pub(super) fn read_log_page(logs: &Logs, state: &Value, args: &Value) -> Result<Value, String> {
     let id = args["job_id"].as_str().ok_or("Missing job_id")?;
     let stream = args["stream"].as_str().ok_or("Missing stream")?;
-    if !matches!(stream, "stdout" | "stderr" | "setup") {
-        return Err("Invalid stream".into());
-    }
+    let index = STREAMS
+        .iter()
+        .position(|&s| s == stream)
+        .ok_or("Invalid stream")?;
+    let log = &logs.streams[index];
     if state["job_id"] != id {
         return Err("Unexpected job identity".into());
     }
-    if state["log_limit_policy"] == "head_tail"
-        && state[format!("{stream}_retained_ranges")].is_array()
-    {
-        return super::head_tail::read(dir, state, args);
+    if let Some(header) = &log.tail {
+        return super::head_tail::read(&logs.dir, state, args, header, log.file.as_ref());
+    }
+    if state[format!("{stream}_retained_ranges")].is_array() {
+        return Err("Missing log tail snapshot".into());
     }
     let size = args["max_bytes"].as_u64().unwrap_or(65536).clamp(1, 65536);
     let total = state[format!("{stream}_bytes")]
@@ -402,30 +440,15 @@ pub(super) fn read_log_page(dir: &Path, state: &Value, args: &Value) -> Result<V
         return Err("Offset is beyond current output".into());
     }
     // A growing stream belongs to the next observation beyond this bound.
-    let path = dir.join(format!("{stream}.log"));
-    let mut data = Vec::new();
-    match File::open(&path) {
-        Ok(mut file) => {
-            let meta = file.metadata().map_err(|e| e.to_string())?;
-            file.seek(SeekFrom::Start(offset))
-                .map_err(|e| e.to_string())?;
-            let count = size.min(total - offset);
-            file.take(count)
-                .read_to_end(&mut data)
-                .map_err(|e| e.to_string())?;
-            let current = fs::metadata(&path).map_err(|e| e.to_string())?;
-            if !same_file(&meta, &current)
-                || meta.len() < total
-                || current.len() < meta.len()
-                || data.len() as u64 != count
-                || (terminal(state) && current.len() != total)
-            {
-                return Err("Log changed while reading output".into());
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && total == 0 => {}
-        Err(e) => return Err(e.to_string()),
-    }
+    let path = logs.dir.join(format!("{stream}.log"));
+    let data = read_bytes(
+        &path,
+        log.file.as_ref(),
+        total,
+        offset,
+        size.min(total - offset),
+        terminal(state),
+    )?;
     let (data, offset, truncated_start) =
         super::output::tail_window(&data, offset, args["tail_lines"].as_u64());
     let next = offset + data.len() as u64;
@@ -440,6 +463,44 @@ pub(super) fn read_log_page(dir: &Path, state: &Value, args: &Value) -> Result<V
     let fields = result.as_object_mut().ok_or("Invalid output metadata")?;
     fields.extend(json!({"job_id":id,"stream":stream,"offset":offset,"next_offset":next,"complete":terminal(state),"eof":terminal(state) && next == total}).as_object().ok_or("Invalid log metadata")?.clone());
     Ok(result)
+}
+
+pub(super) fn read_bytes(
+    path: &Path,
+    expected: Option<&fs::Metadata>,
+    total: u64,
+    offset: u64,
+    count: u64,
+    complete: bool,
+) -> Result<Vec<u8>, String> {
+    let mut data = Vec::new();
+    match File::open(path) {
+        Ok(mut file) => {
+            let meta = file.metadata().map_err(|e| e.to_string())?;
+            if expected.is_some_and(|previous| !same_file(previous, &meta) || previous.len() > meta.len())
+                || (expected.is_none() && total > 0)
+            {
+                return Err("Log changed since observation".into());
+            }
+            file.seek(SeekFrom::Start(offset))
+                .map_err(|e| e.to_string())?;
+            file.take(count)
+                .read_to_end(&mut data)
+                .map_err(|e| e.to_string())?;
+            let current = fs::metadata(path).map_err(|e| e.to_string())?;
+            if !same_file(&meta, &current)
+                || meta.len() < total
+                || current.len() < meta.len()
+                || data.len() as u64 != count
+                || (complete && current.len() != total)
+            {
+                return Err("Log changed while reading output".into());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && total == 0 && expected.is_none() => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    Ok(data)
 }
 
 fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {

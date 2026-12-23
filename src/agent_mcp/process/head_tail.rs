@@ -1,7 +1,7 @@
 use super::{platform, store};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::VecDeque, fs::{self, File}, io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
+use std::{collections::VecDeque, fs::{self, File}, io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
 
 fn snapshot(path: &Path, total: u64, prefix: u64, tail: &VecDeque<u8>) -> Result<(), String> {
@@ -98,7 +98,13 @@ pub(super) fn capture<R: Read + Send + 'static>(mut reader: R, mut prefix_file: 
     })
 }
 
-pub(super) fn read(dir: &Path, state: &Value, args: &Value) -> Result<Value, String> {
+pub(super) fn read(
+    dir: &Path,
+    state: &Value,
+    args: &Value,
+    expected: &Value,
+    file: Option<&fs::Metadata>,
+) -> Result<Value, String> {
     let stream = args["stream"].as_str().ok_or("Missing stream")?;
     let path = dir.join(format!("{stream}.tail"));
     let (header, mut reader) = open(&path)?;
@@ -113,7 +119,7 @@ pub(super) fn read(dir: &Path, state: &Value, args: &Value) -> Result<Value, Str
     let tail_offset = header["tail_offset"]
         .as_u64()
         .ok_or("Missing tail offset")?;
-    if state[format!("{stream}_retained_ranges")] != json!([[0, prefix], [tail_offset, total]]) {
+    if &header != expected || state[format!("{stream}_retained_ranges")] != json!([[0, prefix], [tail_offset, total]]) {
         return Err("Log tail changed since observation".into());
     }
     let size = args["max_bytes"].as_u64().unwrap_or(65536).clamp(1,65536);
@@ -131,15 +137,14 @@ pub(super) fn read(dir: &Path, state: &Value, args: &Value) -> Result<Value, Str
     } else { Value::Null };
     let mut data = Vec::new();
     if offset < prefix {
-        let mut file = File::open(dir.join(format!("{stream}.log"))).map_err(|e| e.to_string())?;
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|e| e.to_string())?;
-        file.take(size.min(prefix - offset))
-            .read_to_end(&mut data)
-            .map_err(|e| e.to_string())?;
-        if data.len() as u64 != size.min(prefix - offset) {
-            return Err("Log prefix changed while reading the tail window".into());
-        }
+        data = store::read_bytes(
+            &dir.join(format!("{stream}.log")),
+            file,
+            prefix,
+            offset,
+            size.min(prefix - offset),
+            store::terminal(state),
+        )?;
         if tail_lines && data.len() < size as usize && offset + data.len() as u64 >= tail_offset {
             let start = (offset + data.len() as u64 - tail_offset) as usize;
             let end = (start + size as usize - data.len()).min(tail.len());

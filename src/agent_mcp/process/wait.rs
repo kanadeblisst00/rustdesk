@@ -9,12 +9,19 @@ pub(super) fn after_start(store: &Store, mut job: Value, wait_ms: u64) -> Result
     let started = Instant::now();
     let limit = Duration::from_millis(wait_ms.min(15000));
     let id = job["job_id"].as_str().ok_or("Missing job_id")?.to_owned();
+    let mut observed = None;
     while !store::terminal(&job) && job["state"] != "unknown" && started.elapsed() < limit {
         std::thread::sleep(Duration::from_millis(50).min(limit.saturating_sub(started.elapsed())));
-        job = store.status(&id)?;
+        let (next, logs) = store.observe(&id)?;
+        job = next;
+        observed = Some(logs);
     }
     if store::terminal(&job) {
-        match collect_output(store, &job, &json!({"compact":true})) {
+        let logs = match observed {
+            Some(logs) => Ok(logs),
+            None => store.directory(&id).and_then(|dir| store::Logs::capture(dir, &job)),
+        };
+        match logs.and_then(|logs| collect_output(&logs, &job, &json!({"compact":true}))) {
             Ok(output) => job["output"] = output,
             Err(error) => job["output_error"] = json!(error),
         }
@@ -27,7 +34,7 @@ pub(super) fn call(store: &Store, args: &Value) -> Result<Value, String> {
     let id = args["job_id"].as_str().ok_or("Missing job_id")?;
     let started = Instant::now();
     let timeout = Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(1000).min(60000));
-    let mut job = store.status(id)?;
+    let (mut job, mut logs) = store.observe(id)?;
     let after_state = args.get("after_state").unwrap_or(&job["state"]).clone();
     let after_phase = args.get("after_phase").unwrap_or(&job["phase"]).clone();
     let event = loop {
@@ -55,17 +62,16 @@ pub(super) fn call(store: &Store, args: &Value) -> Result<Value, String> {
         std::thread::sleep(
             Duration::from_millis(50).min(timeout.saturating_sub(started.elapsed())),
         );
-        job = store.status(id)?;
+        (job, logs) = store.observe(id)?;
     };
-    let output = collect_output(store, &job, args)?;
+    let output = collect_output(&logs, &job, args)?;
     Ok(
         json!({"job":job,"event":event,"waited_ms":started.elapsed().as_millis() as u64,"output":output}),
     )
 }
 
-fn collect_output(store: &Store, job: &Value, args: &Value) -> Result<Value, String> {
+fn collect_output(logs: &store::Logs, job: &Value, args: &Value) -> Result<Value, String> {
     let id = job["job_id"].as_str().ok_or("Missing job_id")?;
-    let dir = store.directory(id)?;
     let mut output = json!({});
     for stream in ["stdout", "stderr", "setup"] {
         let mut query = json!({
@@ -80,7 +86,7 @@ fn collect_output(store: &Store, job: &Value, args: &Value) -> Result<Value, Str
             query.as_object_mut().ok_or("Invalid output query")?.remove("offset");
             query["tail_lines"] = lines.clone();
         }
-        output[stream] = store::read_log_page(&dir, job, &query)?;
+        output[stream] = store::read_log_page(logs, job, &query)?;
     }
     Ok(output)
 }
