@@ -260,10 +260,13 @@ impl<'a> Rpc<'a> {
                 self.budget.check()
             })
             .map_err(|error| RpcFailure::unsent(FailureKind::Timeout, error))?;
-        if !refresh {
-            if let Some(peer) = process.peer(self.generation) {
-                return Ok(peer);
+        if refresh {
+            let mut cached = process.capabilities.lock().unwrap();
+            if matches!(cached.as_ref(), Some((generation, _)) if *generation == self.generation) {
+                *cached = None;
             }
+        } else if let Some(peer) = process.peer(self.generation) {
+            return Ok(peer);
         }
         let mut query = Map::new();
         query.insert("session".into(), json!(self.id.to_string()));
@@ -274,14 +277,8 @@ impl<'a> Rpc<'a> {
             request_id,
             delivery: Delivery::RemoteReceived,
         };
-        if peer["protocol"] != model::WIRE_VERSION
-            || peer["negotiated"] != true
-            || !peer["operations"].is_array()
-        {
-            return Err(invalid_reply(
-                FailureKind::CapabilityMismatch,
-                "Invalid remote capability response",
-            ));
+        if let Err(error) = rustdesk_agent_mcp::process_rpc::validate_capabilities(&peer) {
+            return Err(invalid_reply(FailureKind::CapabilityMismatch, &error));
         }
         let mut cached = process.capabilities.lock().unwrap();
         if self.generation != self.state.generation() {

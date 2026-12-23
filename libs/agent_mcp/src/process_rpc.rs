@@ -105,14 +105,53 @@ pub(crate) fn details(message: &str) -> Option<Value> {
     Some(Value::Object(result))
 }
 
-pub fn validate_peer(peer: &Value, operation: &str, args: &Map<String, Value>) -> Result<(), String> {
+fn operations(peer: &Value) -> Result<&[Value], String> {
     if peer["protocol"] != super::process::WIRE_VERSION || peer["negotiated"] != true {
         return Err("Remote process capability negotiation is unavailable".into());
     }
-    let tool = peer["operations"].as_array().and_then(|tools| tools.iter()
-        .find(|tool| tool["name"] == operation))
+    peer["operations"]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| "Missing remote operation definitions".into())
+}
+
+fn input_schema(tool: &Value) -> Result<&Value, String> {
+    let schema = &tool["inputSchema"];
+    let properties = schema["properties"].as_object().ok_or("Missing remote parameter definitions")?;
+    if schema["type"] != "object"
+        || schema["additionalProperties"] != false
+        || !properties.values().all(Value::is_object)
+        || schema.get("required").is_some_and(|required| {
+            !required.as_array().is_some_and(|keys| {
+                keys.iter().all(|key| key.as_str().is_some_and(|k| properties.contains_key(k)))
+            })
+        })
+    {
+        return Err("Invalid remote operation schema".into());
+    }
+    Ok(schema)
+}
+
+pub fn validate_capabilities(peer: &Value) -> Result<(), String> {
+    let mut names = std::collections::HashSet::new();
+    for tool in operations(peer)? {
+        let name = tool["name"].as_str().ok_or("Missing remote operation name")?;
+        if name.is_empty() || !names.insert(name) {
+            return Err("Empty or duplicate remote operation name".into());
+        }
+        input_schema(tool)?;
+    }
+    Ok(())
+}
+
+pub fn validate_peer(peer: &Value, operation: &str, args: &Map<String, Value>) -> Result<(), String> {
+    let mut tools = operations(peer)?.iter().filter(|tool| tool["name"] == operation);
+    let tool = tools.next()
         .ok_or_else(|| format!("Remote peer does not support {operation}; no operation was sent"))?;
-    super::catalog::validate(&tool["inputSchema"], &Value::Object(args.clone()), "remote arguments")
+    if tools.next().is_some() {
+        return Err("Ambiguous remote operation definition".into());
+    }
+    super::catalog::validate(input_schema(tool)?, &Value::Object(args.clone()), "remote arguments")
         .map_err(|e| format!("{e} for {operation}; inspect the negotiated remote schema; no operation was sent"))
 }
 
@@ -150,6 +189,22 @@ mod tests {
             assert_eq!(detail["job_id"], "same-job");
             assert_eq!(detail["request_id"], "request");
             assert_eq!(detail["retryable"], false);
+        }
+    }
+
+    #[test]
+    fn malformed_or_ambiguous_remote_definitions_do_not_authorize_a_call() {
+        let tool = &crate::catalog::lookup("cancel_process").unwrap().definition;
+        let args = json!({"session":"test","job_id":"job"});
+        let mut peer = json!({"negotiated":true,"protocol":crate::process::WIRE_VERSION});
+        for operations in [
+            json!([{"name":"cancel_process"}]),
+            json!([{"name":"cancel_process","inputSchema":{}}]),
+            json!([tool,tool]),
+        ] {
+            peer["operations"] = operations;
+            assert!(validate_capabilities(&peer).is_err());
+            assert!(validate_peer(&peer, "cancel_process", args.as_object().unwrap()).is_err());
         }
     }
 

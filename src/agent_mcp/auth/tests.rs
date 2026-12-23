@@ -163,29 +163,29 @@ fn process_calls_negotiate_once_per_connection_and_do_not_replay() {
     assert!(call(&cancelled).unwrap_err().contains("not_sent"));
     assert!(rx.try_recv().is_err());
 
+    let mut exchange = |operation: &str, result: Value| {
+        let limit = std::time::Instant::now() + Duration::from_secs(3);
+        let msg = loop {
+            if let Ok(client::Data::Message(msg)) = rx.try_recv() {
+                break msg;
+            }
+            assert!(std::time::Instant::now() < limit);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let request = PROCESS.decode(&msg).unwrap().unwrap();
+        assert_eq!(request["operation"], operation);
+        let reply = PROCESS
+            .encode(&json!({"protocol":request["protocol"],
+            "id":request["id"],"result":result}))
+            .unwrap();
+        assert!(process::response("auth-test-peer", true, &reply));
+    };
     for (reconnect, handshake) in [(false, true), (false, false), (true, true)] {
         if reconnect {
             state.connection_ready();
         }
         std::thread::scope(|scope| {
             let run = scope.spawn(|| call(&RequestBudget::default()));
-            let mut exchange = |operation: &str, result: Value| {
-                let limit = std::time::Instant::now() + Duration::from_secs(3);
-                let msg = loop {
-                    if let Ok(client::Data::Message(msg)) = rx.try_recv() {
-                        break msg;
-                    }
-                    assert!(!run.is_finished() && std::time::Instant::now() < limit);
-                    std::thread::sleep(Duration::from_millis(5));
-                };
-                let request = PROCESS.decode(&msg).unwrap().unwrap();
-                assert_eq!(request["operation"], operation);
-                let reply = PROCESS
-                    .encode(&json!({"protocol":request["protocol"],
-                    "id":request["id"],"result":result}))
-                    .unwrap();
-                assert!(process::response("auth-test-peer", true, &reply));
-            };
             if handshake {
                 let tool = &rustdesk_agent_mcp::catalog::lookup("list_processes")
                     .unwrap()
@@ -203,8 +203,22 @@ fn process_calls_negotiate_once_per_connection_and_do_not_replay() {
                 json!([])
             );
         });
-        assert!(rx.try_recv().is_err());
     }
+    std::thread::scope(|scope| {
+        let refresh = scope.spawn(|| {
+            process::negotiate(
+                &RequestBudget::default(), id, &s, &state, args.as_object().unwrap(),
+            )
+        });
+        exchange(
+            "get_process_capabilities",
+            json!({"negotiated":true,"protocol":rustdesk_agent_mcp::process::WIRE_VERSION,
+                "operations":[{"name":"list_processes"}]}),
+        );
+        assert!(refresh.join().unwrap().unwrap_err().contains("remote_capability_mismatch"));
+        assert!(!state.process.negotiated(state.generation()));
+    });
+    assert!(rx.try_recv().is_err());
 }
 
 #[test]
