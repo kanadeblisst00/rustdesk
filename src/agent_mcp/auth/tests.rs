@@ -163,7 +163,7 @@ fn process_calls_negotiate_once_per_connection_and_do_not_replay() {
     assert!(call(&cancelled).unwrap_err().contains("not_sent"));
     assert!(rx.try_recv().is_err());
 
-    let mut exchange = |operation: &str, result: Value| {
+    let mut receive = |operation: &str| {
         let limit = std::time::Instant::now() + Duration::from_secs(3);
         let msg = loop {
             if let Ok(client::Data::Message(msg)) = rx.try_recv() {
@@ -174,12 +174,16 @@ fn process_calls_negotiate_once_per_connection_and_do_not_replay() {
         };
         let request = PROCESS.decode(&msg).unwrap().unwrap();
         assert_eq!(request["operation"], operation);
+        request
+    };
+    let respond = |request: &Value, result: Value| {
         let reply = PROCESS
             .encode(&json!({"protocol":request["protocol"],
             "id":request["id"],"result":result}))
             .unwrap();
         assert!(process::response("auth-test-peer", true, &reply));
     };
+    let mut exchange = |operation: &str, result: Value| respond(&receive(operation), result);
     for (reconnect, handshake) in [(false, true), (false, false), (true, true)] {
         if reconnect {
             state.connection_ready();
@@ -217,6 +221,34 @@ fn process_calls_negotiate_once_per_connection_and_do_not_replay() {
         );
         assert!(refresh.join().unwrap().unwrap_err().contains("remote_capability_mismatch"));
         assert!(!state.process.negotiated(state.generation()));
+    });
+
+    std::thread::scope(|scope| {
+        let run = scope.spawn(|| {
+            let args = json!({"session":id.to_string(),"job_id":"test"});
+            process::call(
+                &RequestBudget::default(),
+                id,
+                &s,
+                &state,
+                "cancel_process",
+                args.as_object().unwrap(),
+            )
+        });
+        let request = receive("get_process_capabilities");
+        config::OVERWRITE_LOCAL_SETTINGS
+            .write()
+            .unwrap()
+            .insert("agent-mcp-read-only".into(), "Y".into());
+        let tool = &rustdesk_agent_mcp::catalog::lookup("cancel_process").unwrap().definition;
+        respond(
+            &request,
+            json!({"negotiated":true,"protocol":rustdesk_agent_mcp::process::WIRE_VERSION,
+                "operations":[tool]}),
+        );
+        let error = run.join().unwrap().unwrap_err();
+        assert!(error.contains("permission_denied"));
+        assert!(error.contains("not_sent"));
     });
     assert!(rx.try_recv().is_err());
 }

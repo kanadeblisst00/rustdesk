@@ -360,6 +360,13 @@ impl<'a> Rpc<'a> {
                 "Connection changed before sending the request",
             ));
         }
+        let denied = |error: String| failure(Delivery::NotSent, FailureKind::PermissionDenied, &error);
+        budget.check_authorization().map_err(denied)?;
+        if rustdesk_agent_mcp::catalog::lookup(name)
+            .is_some_and(|tool| tool.access == rustdesk_agent_mcp::catalog::Access::Write)
+        {
+            writable().map_err(denied)?;
+        }
         budget
             .check()
             .map_err(|e| failure(Delivery::NotSent, FailureKind::Timeout, &e))?;

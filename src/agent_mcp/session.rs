@@ -100,6 +100,7 @@ pub(super) fn connect(budget: &RequestBudget, args: &Map<String, Value>) -> Tool
         "files" => ConnType::FILE_TRANSFER,
         _ => ConnType::DEFAULT_CONN,
     };
+    budget.check_authorization()?;
     budget.check()?;
     if let Some(s) = sessions::get_session_by_peer_id(peer.into(), conn) {
         if let Some(id) = s.agent_session_ids().first().copied() {

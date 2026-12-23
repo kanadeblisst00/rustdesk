@@ -152,6 +152,38 @@ async fn lan_requires_token_and_rotation_revokes_old_credentials() {
 }
 
 #[tokio::test]
+async fn rotation_during_a_call_revokes_the_forwarded_dispatch_budget() {
+    struct Rotating(Mutex<String>);
+    impl Backend for Rotating {
+        fn token(&self) -> Option<String> {
+            Some(self.0.lock().unwrap().clone())
+        }
+        fn call(&self, _: &str, _: &Map<String, Value>) -> ToolResult {
+            panic!("Missing authenticated context")
+        }
+        fn call_authorized(
+            &self,
+            context: &rustdesk_agent_mcp::context::CallContext,
+            _: &str,
+            _: &Map<String, Value>,
+        ) -> ToolResult {
+            let forwarded = context.budget().clone();
+            forwarded.check_authorization().unwrap();
+            self.0.lock().unwrap().push('x');
+            assert!(forwarded.check_authorization().is_err());
+            assert!(forwarded.check().is_ok());
+            Ok(success(json!({"revoked":true})))
+        }
+    }
+    let backend = Arc::new(Rotating(Mutex::new(TOKEN.into())));
+    let app = http::router(Arc::new(Server::new(backend)));
+    let response = app.oneshot(request("localhost", &[TOKEN], false)).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+    let message: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(message["result"]["structuredContent"]["revoked"], true);
+}
+
+#[tokio::test]
 async fn lan_host_policy_rejects_dns_origins_and_wrong_interfaces() {
     for bind in ["0.0.0.0:59940", "192.168.1.20:59940"] {
         let backend = Fake::new();

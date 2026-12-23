@@ -21,6 +21,7 @@ pub const CONNECTION_QUEUE: Duration = Duration::from_secs(30);
 pub struct RequestBudget {
     deadline: Instant,
     cancelled: Arc<AtomicBool>,
+    authorized: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl Default for RequestBudget {
@@ -28,6 +29,7 @@ impl Default for RequestBudget {
         Self {
             deadline: Instant::now() + Duration::from_secs(60),
             cancelled: Arc::new(AtomicBool::new(false)),
+            authorized: None,
         }
     }
 }
@@ -76,6 +78,13 @@ impl RequestBudget {
         self.check_at(Instant::now())
     }
 
+    pub fn check_authorization(&self) -> Result<(), String> {
+        if self.authorized.as_ref().is_some_and(|valid| !valid()) {
+            return Err("MCP authorization changed before dispatch".into());
+        }
+        Ok(())
+    }
+
     fn check_at(&self, now: Instant) -> Result<(), String> {
         if self.cancelled.load(Ordering::SeqCst) || now >= self.deadline {
             Err("Request cancelled or expired; observe before retrying an uncertain action".into())
@@ -101,6 +110,16 @@ impl CallContext {
             local,
             budget: RequestBudget::default(),
         }
+    }
+
+    pub(crate) fn bind_remote_token(&mut self, backend: &Arc<dyn crate::Backend>, token: String) {
+        let backend = Arc::downgrade(backend);
+        self.budget.authorized = Some(Arc::new(move || {
+            backend
+                .upgrade()
+                .and_then(|backend| backend.token())
+                .is_some_and(|current| crate::http::token_equal(&current, &token))
+        }));
     }
 
     pub fn budget(&self) -> &RequestBudget {

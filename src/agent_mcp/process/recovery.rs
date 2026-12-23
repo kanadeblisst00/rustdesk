@@ -47,6 +47,7 @@ pub(in super::super) fn call(budget: &RequestBudget, args: &Map<String, Value>) 
             .is_some_and(|tx| tx.is_closed())
             || s.connection_round_state.lock().unwrap().is_disconnected();
         if reconnect && can_reconnect(&info, closed) {
+            budget.check_authorization()?;
             budget.check()?;
             s.reconnect(flag(args, "force_relay"));
         }

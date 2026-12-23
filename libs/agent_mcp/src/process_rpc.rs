@@ -38,6 +38,7 @@ impl Delivery {
 #[derive(Clone, Copy, Debug)]
 pub enum FailureKind {
     AuthRequired,
+    PermissionDenied,
     Disconnected,
     Capacity,
     InvalidRequest,
@@ -50,6 +51,7 @@ impl FailureKind {
     fn label(self) -> &'static str {
         match self {
             Self::AuthRequired => "session_auth_required",
+            Self::PermissionDenied => "permission_denied",
             Self::Disconnected => "session_disconnected",
             Self::Capacity => "local_request_capacity",
             Self::InvalidRequest => "invalid_request",

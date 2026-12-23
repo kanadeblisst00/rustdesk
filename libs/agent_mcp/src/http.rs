@@ -229,6 +229,9 @@ async fn handle(
         {
             return None;
         }
+        if !context.local {
+            context.bind_remote_token(&server.backend, token);
+        }
         server.dispatch_authorized(message, &context)
     });
     match tokio::time::timeout_at(deadline.into(), work).await {
