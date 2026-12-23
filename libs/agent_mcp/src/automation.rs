@@ -8,19 +8,7 @@ pub const WIRE_VERSION: &str = "rustdesk-uia/1";
 pub const MAX_WIRE_BYTES: usize = 1024 * 1024;
 
 pub fn is_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "run_ui_steps" | "get_ui_tree"
-            | "get_ui_state"
-            | "find_ui_element"
-            | "find_element"
-            | "invoke_ui_element"
-            | "set_ui_value"
-            | "click_text"
-            | "list_windows"
-            | "get_foreground_window"
-            | "focus_window"
-    )
+    super::catalog::lookup(name).is_some_and(|t| t.route == super::catalog::Route::Automation)
 }
 
 pub fn matches_text(candidate: &str, text: &str, exact: bool, ignore_case: bool) -> bool {

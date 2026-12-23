@@ -293,7 +293,9 @@ impl Backend for DesktopBackend {
             }
             return session::connect(args);
         }
-        if name == "recover_processes" {
+        use rustdesk_agent_mcp::catalog::{lookup, Route};
+        let tool = lookup(name).ok_or("Unknown tool")?;
+        if tool.route == Route::Recovery {
             writable()?;
             return process::recovery::call(args);
         }
@@ -301,10 +303,7 @@ impl Backend for DesktopBackend {
             SessionID::parse_str(string(args, "session")?).map_err(|_| "Invalid session UUID")?;
         let s = session::get(id)?;
         let state = track(id, false)?;
-        let read_only = rustdesk_agent_mcp::catalog::tools()
-            .iter()
-            .find(|t| t["name"] == name)
-            .is_some_and(|t| t["annotations"]["readOnlyHint"] == true);
+        let read_only = tool.read_only;
         if !read_only {
             writable()?;
         }
@@ -332,7 +331,7 @@ impl Backend for DesktopBackend {
             if session::ready(&s).is_err() { terminal::reconnected(&state); }
             return session::terminal_output(&state, args);
         }
-        if rustdesk_agent_mcp::process::is_tool(name) {
+        if matches!(tool.route, Route::Process | Route::Workspace) {
             return process::call(id, &s, &state, name, args);
         }
         if matches!(name, "get_connection_info" | "list_displays") {
@@ -364,7 +363,7 @@ impl Backend for DesktopBackend {
             .try_lock()
             .map_err(|_| "Another action is in progress on this session")?;
         ensure_enabled()?;
-        if rustdesk_agent_mcp::automation::is_tool(name) {
+        if tool.route == Route::Automation {
             return automation::call(id, &s, &state, name, args);
         }
         if name == "execute_actions" {

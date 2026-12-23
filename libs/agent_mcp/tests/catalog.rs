@@ -57,6 +57,9 @@ fn public_order_routes_and_permissions_are_stable() {
             "{name}"
         );
         let read = in_group(READ_ONLY);
+        let registered = catalog::lookup(name).unwrap();
+        assert_eq!(registered.read_only, read, "{name}");
+        assert_eq!(&registered.definition, tool, "{name}");
         assert_eq!(
             tool["annotations"],
             json!({
@@ -124,4 +127,31 @@ fn command_variants_share_options_but_keep_their_own_paths_and_defaults() {
         assert!(actual.as_object_mut().unwrap().remove(field).is_some());
     }
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn registry_is_shared_but_list_results_are_isolated() {
+    let command = catalog::lookup("run_process").unwrap();
+    let other = std::thread::spawn(|| catalog::lookup("run_process").unwrap())
+        .join()
+        .unwrap();
+    assert!(std::ptr::eq(command, other));
+    let mut public = catalog::tools();
+    public[0]["inputSchema"] = json!(null);
+    assert!(catalog::lookup("get_capabilities").unwrap().definition["inputSchema"].is_object());
+    assert!(catalog::lookup("not_a_tool").is_none());
+    assert_eq!(
+        catalog::lookup("recover_processes").unwrap().route,
+        catalog::Route::Recovery
+    );
+    let names: Vec<_> = catalog::peer_tools()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        PROCESS
+            .split_whitespace()
+            .chain(WORKSPACE.split_whitespace())
+            .collect::<Vec<_>>()
+    );
 }

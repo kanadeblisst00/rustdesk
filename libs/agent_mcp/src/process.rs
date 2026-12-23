@@ -1,4 +1,5 @@
-use serde_json::{json, Value};
+use crate::catalog::Route;
+use serde_json::{json, Map, Value};
 
 pub const WIRE_FIELD: u32 = 50002;
 pub const WIRE_VERSION: &str = "rustdesk-process/1";
@@ -18,12 +19,48 @@ pub fn dependency_policy() -> Value {
     })
 }
 
-pub fn tools() -> Vec<Value> {
-    let id = json!({"type":"string","minLength":1,"maxLength":64});
-    let mut result = Vec::new();
+pub(crate) fn id_schema() -> Value {
+    json!({"type":"string","minLength":1,"maxLength":64})
+}
+
+pub(crate) fn session_tool(
+    name: &str,
+    description: &str,
+    read: bool,
+    mut properties: Map<String, Value>,
+    mut required: Vec<&str>,
+) -> Value {
+    properties.insert("session".into(), json!({"type":"string","minLength":1,"maxLength":36}));
+    if !required.contains(&"session") {
+        required.push("session");
+    }
+    json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},"annotations":{"readOnlyHint":read,"destructiveHint":!read,"openWorldHint":true}})
+}
+
+pub(crate) fn command_properties() -> Map<String, Value> {
+    let id = id_schema();
+    let mut properties = json!({"job_id":id,"executable":{"type":"string","minLength":1,"maxLength":32768},"args":{"type":"array","maxItems":256,"items":{"type":"string","maxLength":32768}},"cwd":{"type":"string","minLength":1,"maxLength":32768},"env":{"type":"array","maxItems":128,"items":{"type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":256},"value":{"type":"string","maxLength":32768}},"required":["name","value"],"additionalProperties":false}},"timeout_ms":{"type":"integer","minimum":100,"maximum":86400000},"max_log_bytes":{"type":"integer","minimum":1024,"maximum":268435456}})
+        .as_object().cloned().unwrap_or_default();
+    properties.insert("wait_ms".into(),json!({"type":"integer","minimum":0,"maximum":15000,"default":0,"description":"Wait after launch for completion. Returns the same job_id on expiry without cancellation. A completed job includes up to 16 KiB per stream. Changing wait_ms never starts a second command."}));
+    properties.insert("producer_encoding_hint".into(),json!({"type":"string","enum":["unknown","utf-8","oem","cp936","base64"],"description":"Caller-declared producer encoding recorded for diagnosis. Does not change producer bytes or force the read-side decoder; it is not automatic encoding detection."}));
+    properties.insert("retain_logs".into(), json!({"type":"boolean","default":true,"description":"False drains stdout/stderr/setup without storing their content. State and request metadata (including args/env) remain for idempotency; remove completed jobs to delete those too. Existing output byte limits and termination policy still apply."}));
+    properties.insert("log_limit_policy".into(), json!({"type":"string","enum":["truncate","terminate","head_tail"],"default":"truncate","description":"At max_log_bytes per stream, default truncate keeps the captured prefix and drains/discards further output while the command continues. Status reports logs_truncated independently of exit_code/success. Select head_tail to keep a bounded prefix and rotating tail with original byte offsets, explicit gap/ranges and eof. Explicit terminate kills the process tree and reports log_limit only if the limit triggered termination. Does not change environment_script's separate safety limit."}));
+    properties.insert("environment_script".into(), json!({"type":"object","properties":{"path":{"type":"string","minLength":1,"maxLength":4096},"args":{"type":"array","maxItems":32,"items":{"type":"string","maxLength":4096}},"timeout_ms":{"type":"integer","minimum":100,"maximum":120000}},"required":["path"],"additionalProperties":false,"description":"Windows only: run an absolute .bat/.cmd setup script (e.g. vcvars64.bat), capture its Unicode environment in memory, then launch executable/args normally. Setup inherits the authorized user environment; env/unset_env apply after capture. Setup has a separate timeout (default 120 seconds) and the main command keeps timeout_ms. Setup failure/cancellation never launches the command. Quotes, %, !, ^ and control characters in setup path/args are rejected rather than reinterpreted by CALL. Read setup output with stream:setup."}));
+    properties.insert("unset_env".into(), json!({"type":"array","maxItems":128,"items":{"type":"string","minLength":1,"maxLength":256},"description":"Remove inherited variables. env values may be empty strings; empty and absent are different."}));
+    properties.insert("shell".into(), json!({"type":"string","enum":["none","cmd","powershell"],"description":"Default none preserves direct argv. Windows cmd/powershell require executable to name that shell and exactly one args entry containing the script, without /c or -Command wrappers. PowerShell defaults to NoProfile/NonInteractive, ProgressPreference=SilentlyContinue and ErrorActionPreference=Stop. Unless the script exits explicitly, the last native exit code is propagated. Use exit 0 after intentionally handling a nonzero native result."}));
+    properties
+}
+
+pub(crate) fn definitions() -> Vec<Value> {
+    let id = id_schema();
+    let mut result = vec![session_tool(
+        "run_process",
+        "Start a durable command on an authenticated terminal session. Both peers need an mcp build. shell defaults to none: executable/args are passed directly using OS argv conventions. Select shell cmd/powershell explicitly for Windows script syntax. Default timeout is one hour; maximum 24 hours. Supply a unique job_id and reuse it after uncertain replies; conflicting reuse fails. Returns durable job state. Optional wait_ms can also return completion and bounded output. Logs and environment overrides are stored on the remote machine. Jobs survive connection closure. When the main command exits, all descendants are cleaned up, including Start-Process children; run the long-lived command directly.",
+        false,
+        command_properties(),
+        vec!["job_id", "executable", "cwd"],
+    )];
     for (name, description, read, properties, required) in [
-        ("run_process", "Start a durable command on an authenticated terminal session. Both peers need an mcp build. shell defaults to none: executable/args are passed directly using OS argv conventions. Select shell cmd/powershell explicitly for Windows script syntax. Default timeout is one hour; maximum 24 hours. Supply a unique job_id and reuse it after uncertain replies; conflicting reuse fails. Returns durable job state. Optional wait_ms can also return completion and bounded output. Logs and environment overrides are stored on the remote machine. Jobs survive connection closure. When the main command exits, all descendants are cleaned up, including Start-Process children; run the long-lived command directly.", false,
-            json!({"job_id":id,"executable":{"type":"string","minLength":1,"maxLength":32768},"args":{"type":"array","maxItems":256,"items":{"type":"string","maxLength":32768}},"cwd":{"type":"string","minLength":1,"maxLength":32768},"env":{"type":"array","maxItems":128,"items":{"type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":256},"value":{"type":"string","maxLength":32768}},"required":["name","value"],"additionalProperties":false}},"timeout_ms":{"type":"integer","minimum":100,"maximum":86400000},"max_log_bytes":{"type":"integer","minimum":1024,"maximum":268435456}}), vec!["job_id","executable","cwd"]),
         ("get_process_status", "Read durable command state, exit code, timestamps, log sizes, execution identity, failure_stage, API/OS failure details and termination_requested/reason. Startup failures have no command exit code; Windows exit_code_hex preserves the unsigned bit pattern. Use read_process_output tail_lines or recover_processes for recent logs. A stale worker reports unknown, never success; no PID-based automatic rerun or kill.", true, json!({"job_id":id}), vec!["job_id"]),
         ("reconcile_process", "Reconcile one unknown Windows job using the recorded worker/command creation identities and named job objects. Requires proof the worker and contained trees ended; stale time, PID absence alone, legacy/missing evidence or access denied never release capacity. Preserves original state and logs, records failed/failure_stage:worker_lost with execution_outcome:unknown and success:null when the exit result is lost. Never kills or replays a command. Query the same ID after an uncertain reply.", false, json!({"job_id":id}), vec!["job_id"]),
         ("wait_for_process", "Wait up to 60 seconds for job completion, state/phase change or new log bytes. Returns the durable job and bounded incremental stdout/stderr/setup pages; reuse each next_offset. A wait timeout does not terminate the job. Completed jobs can still have unread log pages (check eof). Survives session replacement when queried with the same job_id.", true, json!({"job_id":id,"timeout_ms":{"type":"integer","minimum":0,"maximum":60000},"stdout_offset":{"type":"integer","minimum":0,"maximum":9007199254740991i64},"stderr_offset":{"type":"integer","minimum":0,"maximum":9007199254740991i64},"setup_offset":{"type":"integer","minimum":0,"maximum":9007199254740991i64},"after_state":{"type":"string","maxLength":64},"after_phase":{"type":"string","maxLength":64},"max_bytes":{"type":"integer","minimum":1,"maximum":32768},"encoding":{"type":"string","enum":["auto","utf-8","oem","cp936","base64"]}}), vec!["job_id"]),
@@ -39,15 +76,6 @@ pub fn tools() -> Vec<Value> {
         ("probe_environment", "Start up to four explicit, durable version probes under the SAME authorized terminal OS identity. Fixed version argv only; no imports, installation, source builds or arbitrary command arguments. Each probe has a stable job_id derived from probe_id, a 5-second process-tree timeout and bounded retained logs. Query those jobs for actual exit codes and output; a discovered path alone is not a usable toolchain. Reuse probe_id after an uncertain reply. Unsupported/bootstrap-prone wrappers require an explicit project-specific run_process probe.", false, json!({"probe_id":{"type":"string","minLength":1,"maxLength":40},"executables":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"string","minLength":1,"maxLength":32}}}), vec!["probe_id","executables"]),
     ] {
         let mut properties = properties.as_object().cloned().unwrap_or_default();
-        if name == "run_process" {
-            properties.insert("wait_ms".into(),json!({"type":"integer","minimum":0,"maximum":15000,"default":0,"description":"Wait after launch for completion. Returns the same job_id on expiry without cancellation. A completed job includes up to 16 KiB per stream. Changing wait_ms never starts a second command."}));
-            properties.insert("producer_encoding_hint".into(),json!({"type":"string","enum":["unknown","utf-8","oem","cp936","base64"],"description":"Caller-declared producer encoding recorded for diagnosis. Does not change producer bytes or force the read-side decoder; it is not automatic encoding detection."}));
-            properties.insert("retain_logs".into(), json!({"type":"boolean","default":true,"description":"False drains stdout/stderr/setup without storing their content. State and request metadata (including args/env) remain for idempotency; remove completed jobs to delete those too. Existing output byte limits and termination policy still apply."}));
-            properties.insert("log_limit_policy".into(), json!({"type":"string","enum":["truncate","terminate","head_tail"],"default":"truncate","description":"At max_log_bytes per stream, default truncate keeps the captured prefix and drains/discards further output while the command continues. Status reports logs_truncated independently of exit_code/success. Select head_tail to keep a bounded prefix and rotating tail with original byte offsets, explicit gap/ranges and eof. Explicit terminate kills the process tree and reports log_limit only if the limit triggered termination. Does not change environment_script's separate safety limit."}));
-            properties.insert("environment_script".into(), json!({"type":"object","properties":{"path":{"type":"string","minLength":1,"maxLength":4096},"args":{"type":"array","maxItems":32,"items":{"type":"string","maxLength":4096}},"timeout_ms":{"type":"integer","minimum":100,"maximum":120000}},"required":["path"],"additionalProperties":false,"description":"Windows only: run an absolute .bat/.cmd setup script (e.g. vcvars64.bat), capture its Unicode environment in memory, then launch executable/args normally. Setup inherits the authorized user environment; env/unset_env apply after capture. Setup has a separate timeout (default 120 seconds) and the main command keeps timeout_ms. Setup failure/cancellation never launches the command. Quotes, %, !, ^ and control characters in setup path/args are rejected rather than reinterpreted by CALL. Read setup output with stream:setup."}));
-            properties.insert("unset_env".into(), json!({"type":"array","maxItems":128,"items":{"type":"string","minLength":1,"maxLength":256},"description":"Remove inherited variables. env values may be empty strings; empty and absent are different."}));
-            properties.insert("shell".into(), json!({"type":"string","enum":["none","cmd","powershell"],"description":"Default none preserves direct argv. Windows cmd/powershell require executable to name that shell and exactly one args entry containing the script, without /c or -Command wrappers. PowerShell defaults to NoProfile/NonInteractive, ProgressPreference=SilentlyContinue and ErrorActionPreference=Stop. Unless the script exits explicitly, the last native exit code is propagated. Use exit 0 after intentionally handling a nonzero native result."}));
-        }
         if matches!(name, "read_process_output" | "wait_for_process" | "read_remote_file") {
             properties.insert("include_base64".into(), json!({"type":"boolean","default":name=="read_remote_file","description":"Set true for raw bytes alongside decoded output. Defaults false for process logs and true for file reads. Undecodable, ambiguous, split or explicitly base64 output always preserves raw bytes."}));
         }
@@ -73,33 +101,27 @@ pub fn tools() -> Vec<Value> {
                 "kind":{"type":"string","enum":["file","directory"]}},"required":["id","path","kind"],"additionalProperties":false},
                 "description":"Report existence/type by id only; never read contents of deployment configurations."}));
         }
-        properties.insert("session".into(), json!({"type":"string","minLength":1,"maxLength":36}));
-        let mut required = required;
-        required.push("session");
-        result.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},"annotations":{"readOnlyHint":read,"destructiveHint":!read,"openWorldHint":true}}));
+        result.push(session_tool(name, description, read, properties, required));
     }
-    result.push(json!({"name":"recover_processes","description":"Find retained jobs by device_id, using its authenticated terminal OS identity. By default opens a headless terminal connection or reconnects a disconnected transport once; authentication/2FA/approval is never bypassed. Does not submit/replay/cancel commands. Optional job_id returns its status and recent bounded logs. reconnect:false only uses an existing session. Returns connection and observation separately; unavailable remote state is never reported as job failure.","inputSchema":{"type":"object","properties":{"device_id":{"type":"string","minLength":1,"maxLength":256},"job_id":id,"reconnect":{"type":"boolean"},"force_relay":{"type":"boolean"},"timeout_ms":{"type":"integer","minimum":100,"maximum":30000}},"required":["device_id"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true}}));
     result
 }
 
+pub(crate) fn recovery_tool() -> Value {
+    let id = id_schema();
+    json!({"name":"recover_processes","description":"Find retained jobs by device_id, using its authenticated terminal OS identity. By default opens a headless terminal connection or reconnects a disconnected transport once; authentication/2FA/approval is never bypassed. Does not submit/replay/cancel commands. Optional job_id returns its status and recent bounded logs. reconnect:false only uses an existing session. Returns connection and observation separately; unavailable remote state is never reported as job failure.","inputSchema":{"type":"object","properties":{"device_id":{"type":"string","minLength":1,"maxLength":256},"job_id":id,"reconnect":{"type":"boolean"},"force_relay":{"type":"boolean"},"timeout_ms":{"type":"integer","minimum":100,"maximum":30000}},"required":["device_id"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true}})
+}
+
+pub fn tools() -> Vec<Value> {
+    crate::catalog::definitions()
+        .iter()
+        .filter(|t| matches!(t.route, Route::Process | Route::Recovery))
+        .map(|t| t.definition.clone())
+        .collect()
+}
+
 pub fn is_tool(name: &str) -> bool {
-    crate::workspace::is_tool(name)
-        || matches!(
-            name,
-            "run_process"
-                | "reconcile_process"
-                | "get_process_status"
-                | "wait_for_process"
-                | "extend_process_timeout"
-                | "list_processes"
-                | "read_process_output"
-                | "cancel_process"
-                | "remove_process"
-                | "remove_processes"
-                | "get_environment"
-                | "probe_environment"
-                | "read_remote_file"
-        )
+    crate::catalog::lookup(name)
+        .is_some_and(|t| matches!(t.route, Route::Process | Route::Workspace))
 }
 
 pub fn validate(operation: &str, arguments: &Value) -> Result<(), String> {
@@ -108,12 +130,10 @@ pub fn validate(operation: &str, arguments: &Value) -> Result<(), String> {
             "session":{"type":"string","minLength":1,"maxLength":36}},
             "required":["session"],"additionalProperties":false}), arguments, "arguments");
     }
-    let tool = tools()
-        .into_iter()
-        .chain(crate::workspace::tools())
-        .find(|t| t["name"] == operation)
+    let tool = crate::catalog::lookup(operation)
+        .filter(|t| matches!(t.route, Route::Process | Route::Workspace | Route::Recovery))
         .ok_or("Unknown process operation")?;
-    crate::catalog::validate(&tool["inputSchema"], arguments, "arguments")?;
+    crate::catalog::validate(&tool.definition["inputSchema"], arguments, "arguments")?;
     if matches!(operation, "read_process_output" | "read_remote_file")
         && arguments.get("tail_lines").is_some()
         && arguments.get("offset").is_some()

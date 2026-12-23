@@ -26,9 +26,7 @@ fn executable_hash() -> Result<String, String> {
 
 pub(super) fn observe() -> Value {
     let hash = executable_hash();
-    let mut operations: Vec<_> = rustdesk_agent_mcp::process::tools().into_iter()
-        .filter(|t| t["name"] != "recover_processes")
-        .chain(rustdesk_agent_mcp::workspace::tools()).collect();
+    let mut operations: Vec<_> = rustdesk_agent_mcp::catalog::peer_tools().cloned().collect();
     if !cfg!(windows) {
         operations.retain(|tool| tool["name"] != "reconcile_process");
         for tool in &mut operations {

@@ -1,7 +1,9 @@
+use crate::catalog::Route;
+use crate::process::{command_properties, id_schema, session_tool};
 use serde_json::{json, Value};
 
-pub fn tools() -> Vec<Value> {
-    let id = json!({"type":"string","minLength":1,"maxLength":64});
+pub(crate) fn definitions() -> Vec<Value> {
+    let id = id_schema();
     let mut result = Vec::new();
     for (name, description, read, properties, required) in [
         ("create_workspace", "Create private source/build/artifacts/reports directories on the remote terminal user account. source_revision is a caller-declared label, not proof of a Git checkout. Upload/clone sources then seal_workspace. Reusing an ID with another revision fails.", false, json!({"workspace_id":id,"source_revision":{"type":"string","minLength":1,"maxLength":256}}), vec!["workspace_id","source_revision"]),
@@ -30,52 +32,45 @@ pub fn tools() -> Vec<Value> {
         if name == "seal_workspace" {
             props.insert("source_excludes".into(), json!({"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":4096},"description":"Explicit source-relative files or directory subtrees excluded from fingerprinting, e.g. [\"dist\",\".cache\"]. No wildcards/trailing slash. Saved in the seal and reused before/after jobs. Omit to retain the previous rules; [] resets them. Excluded content has no source integrity guarantee. Prefer build/ for generated outputs."}));
         }
-        props.insert("session".into(), json!({"type":"string","minLength":1,"maxLength":36}));
-        let mut required = required;
-        required.push("session");
-        result.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false},"annotations":{"readOnlyHint":read,"destructiveHint":!read,"openWorldHint":true}}));
+        result.push(session_tool(name, description, read, props, required));
     }
-    let mut run = crate::process::tools().remove(0);
-    run["name"] = json!("run_workspace_process");
-    run["description"] = json!("Run a durable command exclusively in a sealed workspace. cwd is workspace-relative (default build). Verify the source fingerprint before launching. Prevents two cooperating jobs from sharing one build directory; use separate workspaces for parallel platforms. Other terminal/file tools and humans are not locked out. Query with the standard process status/output/cancel tools.");
-    run["inputSchema"]["properties"]["workspace_id"] = id;
-    run["inputSchema"]["properties"]["cwd"] =
-        json!({"type":"string","minLength":1,"maxLength":4096});
-    run["inputSchema"]["required"] = json!(["session", "workspace_id", "job_id", "executable"]);
-    let mut bundle=run.clone();
-    bundle["name"]=json!("run_workspace_bundle");
-    bundle["description"]=json!("Create a new workspace, upload 1–8 small UTF-8 files (16 KiB each, 64 KiB total), seal and run one durable command from source/. Supply unused workspace_id and job_id. Return requested artifacts up to 16 KiB each after verified success. Optional cleanup deletes only this new, fully collected workspace. Pending jobs stay durable. Query the same job_id on uncertain delivery. Repeat identical inputs with the same IDs to collect after completion. Never submit a replacement automatically.");
-    let props=&mut bundle["inputSchema"]["properties"];
-    if let Some(map)=props.as_object_mut() {map.remove("cwd");}
+    let mut command = command_properties();
+    command.insert("workspace_id".into(), id);
+    command.insert("cwd".into(), json!({"type":"string","minLength":1,"maxLength":4096}));
+    result.push(session_tool(
+        "run_workspace_process",
+        "Run a durable command exclusively in a sealed workspace. cwd is workspace-relative (default build). Verify the source fingerprint before launching. Prevents two cooperating jobs from sharing one build directory; use separate workspaces for parallel platforms. Other terminal/file tools and humans are not locked out. Query with the standard process status/output/cancel tools.",
+        false,
+        command.clone(),
+        vec!["session", "workspace_id", "job_id", "executable"],
+    ));
+
+    command.remove("cwd");
+    let mut bundle = session_tool(
+        "run_workspace_bundle",
+        "Create a new workspace, upload 1–8 small UTF-8 files (16 KiB each, 64 KiB total), seal and run one durable command from source/. Supply unused workspace_id and job_id. Return requested artifacts up to 16 KiB each after verified success. Optional cleanup deletes only this new, fully collected workspace. Pending jobs stay durable. Query the same job_id on uncertain delivery. Repeat identical inputs with the same IDs to collect after completion. Never submit a replacement automatically.",
+        false,
+        command,
+        vec!["session", "workspace_id", "job_id", "executable", "files"],
+    );
+    let props = &mut bundle["inputSchema"]["properties"];
     let path=json!({"type":"string","minLength":1,"maxLength":160});
     props["files"]=json!({"type":"array","minItems":1,"maxItems":8,"description":"Each path is source/filename, one ASCII filename without subdirectories.","items":{"type":"object","additionalProperties":false,"required":["path","text"],"properties":{"path":path,"text":{"type":"string","maxLength":16384}}}});
     props["artifacts"]=json!({"type":"array","minItems":0,"maxItems":8,"description":"Explicit artifacts/filename paths.","items":path});
     props["cleanup"]=json!({"type":"boolean","default":false});
-    props["wait_ms"]["default"]=json!(3000);
-    bundle["inputSchema"]["required"]=json!(["session","workspace_id","job_id","executable","files"]);
-    result.push(run);
+    props["wait_ms"]["default"] = json!(3000);
     result.push(bundle);
     result
 }
 
+pub fn tools() -> Vec<Value> {
+    crate::catalog::definitions()
+        .iter()
+        .filter(|t| t.route == Route::Workspace)
+        .map(|t| t.definition.clone())
+        .collect()
+}
+
 pub fn is_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "create_workspace"
-            | "get_workspace"
-            | "begin_workspace_download"
-            | "get_workspace_download"
-            | "remove_workspace_download"
-            | "read_workspace_download"
-            | "finish_workspace_download"
-            | "get_workspace_upload"
-            | "write_workspace_file"
-            | "read_workspace_file"
-            | "seal_workspace"
-            | "get_artifact_manifest"
-            | "publish_artifact"
-            | "remove_workspace"
-            | "run_workspace_process"
-            | "run_workspace_bundle"
-    )
+    crate::catalog::lookup(name).is_some_and(|t| t.route == Route::Workspace)
 }

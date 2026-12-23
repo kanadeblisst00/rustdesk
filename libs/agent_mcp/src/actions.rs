@@ -20,12 +20,8 @@ pub fn validate_newlines(args: &Map<String, Value>) -> Result<(), String> {
 }
 
 pub fn prepare(session: &str, args: &Map<String, Value>) -> Result<Vec<Action>, String> {
-    let tools = catalog::tools();
-    let batch = tools
-        .iter()
-        .find(|t| t["name"] == "execute_actions")
-        .ok_or("Missing batch schema")?;
-    catalog::validate(&batch["inputSchema"], &json!(args), "batch")?;
+    let batch = catalog::lookup("execute_actions").ok_or("Missing batch schema")?;
+    catalog::validate(&batch.definition["inputSchema"], &json!(args), "batch")?;
     let mut prepared = Vec::new();
     let mut total_delay = 0;
     for action in args["actions"].as_array().ok_or("Missing actions")? {
@@ -38,11 +34,8 @@ pub fn prepare(session: &str, args: &Map<String, Value>) -> Result<Vec<Action>, 
             return Err("Batch actions cannot override session".into());
         }
         arguments.insert("session".into(), json!(session));
-        let tool = tools
-            .iter()
-            .find(|t| t["name"] == name)
-            .ok_or("Unknown action")?;
-        catalog::validate(&tool["inputSchema"], &json!(arguments), "action")?;
+        let tool = catalog::lookup(name).ok_or("Unknown action")?;
+        catalog::validate(&tool.definition["inputSchema"], &json!(arguments), "action")?;
         if name == "keyboard_input" {
             validate_newlines(&arguments)?;
         }
