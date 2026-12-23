@@ -38,6 +38,10 @@ on:
         description: Mark the published Release as a pre-release
         type: boolean
         default: false
+      skip_macos_x64:
+        description: Skip macOS Intel (x64) build and publish the remaining platforms
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -60,7 +64,30 @@ jobs:
   bridge:
     runs-on: ubuntu-22.04
     timeout-minutes: 40
+    outputs:
+      desktop_matrix: ${{ steps.desktop_matrix.outputs.matrix }}
     steps:
+      - name: Compute desktop build matrix
+        id: desktop_matrix
+        env:
+          SKIP_MACOS_X64: ${{ inputs.skip_macos_x64 == true }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          entries = [
+              {"platform": "windows-x64", "os": "windows-2022", "rust": "1.75", "target": "x86_64-pc-windows-msvc", "triplet": "x64-windows-static"},
+              {"platform": "linux-x64", "os": "ubuntu-22.04", "rust": "1.75", "target": "x86_64-unknown-linux-gnu", "triplet": "x64-linux"},
+              {"platform": "linux-arm64", "os": "ubuntu-22.04-arm", "rust": "1.75", "target": "aarch64-unknown-linux-gnu", "triplet": "arm64-linux"},
+              {"platform": "macos-x64", "os": "macos-15-intel", "rust": "1.81", "target": "x86_64-apple-darwin", "triplet": "x64-osx"},
+              {"platform": "macos-arm64", "os": "macos-15", "rust": "1.81", "target": "aarch64-apple-darwin", "triplet": "arm64-osx"},
+          ]
+          if os.environ.get("SKIP_MACOS_X64") == "true":
+              entries = [e for e in entries if e["platform"] != "macos-x64"]
+          payload = json.dumps({"include": entries}, separators=(",", ":"))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+              stream.write(f"matrix={payload}\n")
+          print("Selected platforms:", [e["platform"] for e in entries])
+          PY
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           submodules: recursive
@@ -206,33 +233,7 @@ jobs:
     timeout-minutes: 150
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - platform: windows-x64
-            os: windows-2022
-            rust: "1.75"
-            target: x86_64-pc-windows-msvc
-            triplet: x64-windows-static
-          - platform: linux-x64
-            os: ubuntu-22.04
-            rust: "1.75"
-            target: x86_64-unknown-linux-gnu
-            triplet: x64-linux
-          - platform: linux-arm64
-            os: ubuntu-22.04-arm
-            rust: "1.75"
-            target: aarch64-unknown-linux-gnu
-            triplet: arm64-linux
-          - platform: macos-x64
-            os: macos-15-intel
-            rust: "1.81"
-            target: x86_64-apple-darwin
-            triplet: x64-osx
-          - platform: macos-arm64
-            os: macos-15
-            rust: "1.81"
-            target: aarch64-apple-darwin
-            triplet: arm64-osx
+      matrix: ${{ fromJson(needs.bridge.outputs.desktop_matrix) }}
     defaults:
       run:
         shell: bash
@@ -658,6 +659,7 @@ jobs:
       ISOLATED_MACOS: ${{ inputs.isolated_macos == true }}
       LOCAL_WINDOWS: ${{ inputs.local_windows == true }}
       LOCAL_UNIX: ${{ inputs.local_unix == true }}
+      SKIP_MACOS_X64: ${{ inputs.skip_macos_x64 == true }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -691,11 +693,12 @@ jobs:
               'rustdesk-mcp-windows-x64-install.exe',
               'rustdesk-mcp-linux-x64.tar.gz',
               'rustdesk-mcp-linux-arm64.tar.gz',
-              'rustdesk-mcp-macos-x64.app.zip',
               'rustdesk-mcp-macos-arm64.app.zip',
               'rustdesk-mcp-android-arm64.apk',
               'rustdesk-mcp-toolkit.zip',
           ]
+          if os.environ.get('SKIP_MACOS_X64') != 'true':
+              names.append('rustdesk-mcp-macos-x64.app.zip')
           for name in names:
               matches = [p for p in incoming.rglob(name) if p.is_file()]
               if len(matches) != 1 or not matches[0].stat().st_size:
@@ -732,6 +735,11 @@ jobs:
               raise SystemExit(f'Release notes file is empty: {notes_path}')
 
           run_url = f'{os.environ["GITHUB_SERVER_URL"]}/{os.environ["GITHUB_REPOSITORY"]}/actions/runs/{os.environ["GITHUB_RUN_ID"]}'
+          build_summary = (
+              '已构建平台构建成功并已通过原生 worker 验证；本次发布跳过 Intel Mac（macos-x64）'
+              if os.environ.get('SKIP_MACOS_X64') == 'true'
+              else '全部平台构建成功并已通过原生 worker 验证'
+          )
           footer_lines = [
               '',
               '---',
@@ -739,7 +747,7 @@ jobs:
               '### 附件与校验信息',
               '',
               f'- 源码提交：`{os.environ["GITHUB_SHA"]}`',
-              f'- 构建与验证记录：[GitHub Actions 运行记录]({run_url})（全部平台构建成功并已通过原生 worker 验证）',
+              f'- 构建与验证记录：[GitHub Actions 运行记录]({run_url})（{build_summary}）',
           ]
           non_default = []
           if os.environ.get('ISOLATED_MACOS') == 'true':
@@ -798,7 +806,7 @@ jobs:
           else
             gh release edit "$tag" --draft=false --latest
           fi
-          gh release view "$tag" --json url,isDraft,isLatest,tagName > release-result.json
+          gh release view "$tag" --json url,isDraft,isPrerelease,tagName > release-result.json
           python3 - <<'PY'
           import json, os, pathlib
           result = json.loads(pathlib.Path('release-result.json').read_text(encoding='utf-8'))
