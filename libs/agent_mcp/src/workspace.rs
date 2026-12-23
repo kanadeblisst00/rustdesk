@@ -36,7 +36,10 @@ pub(crate) fn definitions() -> Vec<Value> {
     }
     let mut command = command_properties();
     command.insert("workspace_id".into(), id);
-    command.insert("cwd".into(), json!({"type":"string","minLength":1,"maxLength":4096}));
+    command.insert(
+        "cwd".into(),
+        json!({"type":"string","minLength":1,"maxLength":4096}),
+    );
     result.push(session_tool(
         "run_workspace_process",
         "Run a durable command exclusively in a sealed workspace. cwd is workspace-relative (default build). Verify the source fingerprint before launching. Prevents two cooperating jobs from sharing one build directory; use separate workspaces for parallel platforms. Other terminal/file tools and humans are not locked out. Query with the standard process status/output/cancel tools.",

@@ -4,6 +4,8 @@
 
 两端均须更新到包含本功能的 `mcp` 构建。控制端启用 MCP；被控端只需要 RustDesk 终端访问授权，不必开启 HTTP MCP 监听。Python、编译器、SDK 和项目依赖仍属于目标机器的构建环境，命令任务本身不需要 Python。
 
+首次调用可以直接发送作业请求。`get_capabilities(session)` 可查询当前连接的远端能力，协商被拒时返回结构化错误。已协商的会话重连后须重新协商。若远端声明的能力不支持所请求的操作或参数，控制端返回 `not_sent`。`read_process_output` 保留原始参数，遇到明确拒绝、断线或超时不会删除 `include_base64` 或自动重发。
+
 先通过 `connect_device(kind:"terminal")` 完成认证。无需打开 PTY，直接调用：
 
 ```json

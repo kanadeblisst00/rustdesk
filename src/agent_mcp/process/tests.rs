@@ -2,15 +2,41 @@ use super::*;
 
 #[cfg(feature = "mcp")]
 #[test]
-fn process_receipt_is_not_a_result_and_legacy_final_replies_still_work() {
+fn process_receipts_and_pre_dispatch_rejections_are_distinct() {
     let mut pending = Pending::default();
     pending.accept(&json!({"received":true}));
     assert!(pending.received);
     assert!(pending.result.is_none());
     pending.accept(&json!({"result":{"state":"starting"}}));
     assert_eq!(pending.result.take().unwrap().unwrap()["state"], "starting");
-    pending.accept(&json!({"error":"Unknown process operation"}));
-    assert_eq!(pending.result.take().unwrap().unwrap_err(), "Unknown process operation");
+    let mut rejected = Pending::default();
+    rejected.accept(&json!({"error":"Unknown process operation"}));
+    assert!(rejected.received);
+    assert_eq!(
+        rejected.result.take().unwrap().unwrap_err(),
+        "Unknown process operation"
+    );
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn process_schema_is_optional_before_negotiation_and_bound_to_one_connection() {
+    let state = State::default();
+    let args = json!({"session":"s","job_id":"j","stream":"stdout","include_base64":false});
+    let args = args.as_object().unwrap();
+    let name = "read_process_output";
+    state.validate_operation(0, name, args).unwrap();
+    let mut report = capabilities::observe();
+    *state.capabilities.lock().unwrap() = Some((0, Arc::new(report.clone())));
+    capabilities::summarize(&mut report);
+    assert!(report.get("operations").is_none());
+    assert!(state.negotiated(0));
+    state.validate_operation(0, name, args).unwrap();
+    assert!(!state.negotiated(1));
+    assert!(state.validate_operation(1, name, args).is_err());
+    let unsupported = json!({"protocol":model::WIRE_VERSION,"negotiated":true,"operations":[]});
+    *state.capabilities.lock().unwrap() = Some((1, Arc::new(unsupported)));
+    assert!(state.validate_operation(1, name, args).is_err());
 }
 use std::path::PathBuf;
 

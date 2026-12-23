@@ -111,7 +111,10 @@ impl Server {
                     "instructions":instructions})
             }
             "ping" => json!({}),
-            "tools/list" => Value::Object(Map::from_iter([("tools".into(), Value::Array(catalog::tools()))])),
+            "tools/list" => Value::Object(Map::from_iter([(
+                "tools".into(),
+                Value::Array(catalog::tools()),
+            )])),
             "tools/call" => {
                 let Some(name) = params.get("name").and_then(Value::as_str) else {
                     return Some(error(id, -32602, "Tool name is required"));
@@ -120,7 +123,9 @@ impl Server {
                     return Some(error(id, -32602, "Unknown tool"));
                 };
                 let args = params.get("arguments").unwrap_or(&empty);
-                if let Err(e) = catalog::validate(&tool.definition["inputSchema"], args, "arguments") {
+                if let Err(e) =
+                    catalog::validate(&tool.definition["inputSchema"], args, "arguments")
+                {
                     return Some(error(id, -32602, &e));
                 }
                 let Some(args) = args.as_object() else {

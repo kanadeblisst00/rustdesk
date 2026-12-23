@@ -314,8 +314,11 @@ pub(super) fn call(
             } else if name.starts_with("terminal_") {
                 terminal::send_action(s, state, name, args)?;
                 if name == "terminal_open" {
-                    let mut result = terminal::opened(state, number(args, "terminal_id", 1) as i32,
-                        number(args, "timeout_ms", 3000) as u64);
+                    let mut result = terminal::opened(
+                        state,
+                        number(args, "terminal_id", 1) as i32,
+                        number(args, "timeout_ms", 3000) as u64,
+                    );
                     result["after_cursor"] = json!(cursor);
                     result["queued"] = json!(true);
                     return Ok(success(result));

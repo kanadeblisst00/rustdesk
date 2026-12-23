@@ -57,12 +57,28 @@ impl Pending {
 #[derive(Default)]
 pub(super) struct State {
     pending: Mutex<HashMap<String, Pending>>,
-    capabilities: Mutex<Option<(u64, Value)>>,
+    capabilities: Mutex<Option<(u64, Arc<Value>)>>,
 }
 
 impl State {
     pub(super) fn negotiated(&self, generation: u64) -> bool {
         self.capabilities.lock().unwrap().as_ref().is_some_and(|(observed,_)| *observed == generation)
+    }
+
+    fn validate_operation(
+        &self,
+        generation: u64,
+        name: &str,
+        args: &Map<String, Value>,
+    ) -> Result<(), String> {
+        let cached = self.capabilities.lock().unwrap().clone();
+        let Some((observed, peer)) = cached else {
+            return Ok(());
+        };
+        if observed != generation {
+            return Err("Connection changed; negotiate get_capabilities(session) again before sending operations".into());
+        }
+        rustdesk_agent_mcp::process_rpc::validate_peer(&peer, name, args)
     }
 }
 
@@ -150,37 +166,21 @@ pub(super) fn call(
     name: &str,
     args: &Map<String, Value>,
 ) -> ToolResult {
-    let connection_generation = (name == "read_process_output" && args.contains_key("include_base64"))
-        .then(||state.automation.generation());
-    if name != "get_process_capabilities" {
-        let peer = state.process.capabilities.lock().unwrap().clone();
-        if let Some((generation, peer)) = peer {
-            if connection_generation == Some(generation) && generation == state.automation.generation() {
-                if let Some(compatibility) = rustdesk_agent_mcp::process_rpc::LogReadCompatibility::negotiated(&peer,name,args) {
-                    let result = call(id,s,state,name,&compatibility.arguments);
-                    return compatibility.finish(result);
-                }
-            }
-            let check = if generation != state.automation.generation() {
-                Err("Connection changed; negotiate get_capabilities(session) again before sending operations".into())
-            } else {
-                rustdesk_agent_mcp::process_rpc::validate_peer(&peer, name, args)
-            };
-            check.map_err(|error: String| rustdesk_agent_mcp::process_rpc::failure(name,
-                &uuid::Uuid::new_v4().to_string(), args, "not_sent", "remote_capability_mismatch", &error))?;
-        }
-    }
-    let result = request(id, s, state, name, args, None);
-    if let Some(connection_generation) = connection_generation {
-        if let Err(error) = &result {
-            if let Some(compatibility) = rustdesk_agent_mcp::process_rpc::LogReadCompatibility::rejected(error,name,args) {
-                if connection_generation != state.automation.generation() { return result; }
-                let result = call(id,s,state,name,&compatibility.arguments);
-                return compatibility.finish(result);
-            }
-        }
-    }
-    result
+    let generation = state.automation.generation();
+    state
+        .process
+        .validate_operation(generation, name, args)
+        .map_err(|error| {
+            rustdesk_agent_mcp::process_rpc::failure(
+                name,
+                &uuid::Uuid::new_v4().to_string(),
+                args,
+                "not_sent",
+                "remote_capability_mismatch",
+                &error,
+            )
+        })?;
+    request(id, s, state, generation, name, args, None)
 }
 
 pub(super) fn negotiate(id: SessionID, s: &crate::flutter::FlutterSession,
@@ -192,24 +192,24 @@ pub(super) fn negotiate_with_timeout(id: SessionID, s: &crate::flutter::FlutterS
     state: &SessionState, args: &Map<String, Value>, timeout: Option<Duration>) -> ToolResult {
     let generation = state.automation.generation();
     let query = json!({"session":args.get("session")});
-    let response = request(id, s, state, "get_process_capabilities", query.as_object().ok_or("Invalid capability query")?, timeout);
-    let peer = match response {
-        Ok(response) => response["structuredContent"].clone(),
-        Err(error) if error == "Unknown process operation" => {
-            return Ok(success(json!({"session":id.to_string(),"device_id":s.lc.read().unwrap().get_id(),"negotiated":false,
-                "reason":"legacy_peer","operations":[],"recovery":"Update the remote MCP build before relying on its operations or parameter limits"})));
-        }
-        Err(error) => return Err(error),
-    };
+    let mut response = request(
+        id,
+        s,
+        state,
+        generation,
+        "get_process_capabilities",
+        query.as_object().ok_or("Invalid capability query")?,
+        timeout,
+    )?;
+    let mut peer = response["structuredContent"].take();
     if peer["protocol"] != model::WIRE_VERSION || peer["negotiated"] != true || !peer["operations"].is_array() {
         return Err("Invalid remote capability response".into());
     }
     if generation != state.automation.generation() {
         return Err("Connection changed during capability negotiation; query again".into());
     }
-    *state.process.capabilities.lock().unwrap() = Some((generation, peer.clone()));
+    *state.process.capabilities.lock().unwrap() = Some((generation, Arc::new(peer.clone())));
     let mut controller = capabilities::observe();
-    let mut peer = peer;
     if args.get("summary_only") == Some(&Value::Bool(true)) {
         capabilities::summarize(&mut controller);
         capabilities::summarize(&mut peer);
@@ -219,8 +219,15 @@ pub(super) fn negotiate_with_timeout(id: SessionID, s: &crate::flutter::FlutterS
         "controller":controller,"peer":peer})))
 }
 
-fn request(id: SessionID, s: &crate::flutter::FlutterSession, state: &SessionState,
-    name: &str, args: &Map<String, Value>, timeout: Option<Duration>) -> ToolResult {
+fn request(
+    id: SessionID,
+    s: &crate::flutter::FlutterSession,
+    state: &SessionState,
+    generation: u64,
+    name: &str,
+    args: &Map<String, Value>,
+    timeout: Option<Duration>,
+) -> ToolResult {
     let request_id = uuid::Uuid::new_v4().to_string();
     let failure = |delivery: &str, kind: &str, message: &str| {
         rustdesk_agent_mcp::process_rpc::failure(name, &request_id, args, delivery, kind, message)
@@ -245,10 +252,16 @@ fn request(id: SessionID, s: &crate::flutter::FlutterSession, state: &SessionSta
         }
     }
     let _guard = Guard(&state.process, request_id.clone());
-    let generation = state.automation.generation();
     let msg = encode(
         &json!({"protocol":model::WIRE_VERSION,"id":request_id,"operation":name,"arguments":args,"receipts":true}),
     ).map_err(|e| failure("not_sent", "invalid_request", &e))?;
+    if generation != state.automation.generation() {
+        return Err(failure(
+            "not_sent",
+            "session_disconnected",
+            "Connection changed before sending the request",
+        ));
+    }
     session::send(s, crate::client::Data::Message(msg)).map_err(|e| failure("not_sent", "session_disconnected", &e))?;
     let started = Instant::now();
     let request_timeout = timeout.unwrap_or_else(|| rustdesk_agent_mcp::process_rpc::timeout(name, args));
@@ -270,7 +283,6 @@ fn request(id: SessionID, s: &crate::flutter::FlutterSession, state: &SessionSta
         {
             return match result {
                 Ok(result) => Ok(success(result)),
-                Err(error) if name == "get_process_capabilities" && error == "Unknown process operation" => Err(error),
                 Err(error) => Err(failure("remote_received", "remote_operation_error", &error)),
             };
         }

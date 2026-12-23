@@ -78,8 +78,7 @@ pub(super) fn wait(id: SessionID, original: &crate::flutter::FlutterSession,
             let result = process::negotiate_with_timeout(id, &s, state,
                 query.as_object().ok_or("Invalid readiness query")?, Some(deadline.saturating_duration_since(Instant::now())));
             match result {
-                Ok(result) if result["structuredContent"]["negotiated"] == true => continue,
-                Ok(result) => info["channel_observation"] = result["structuredContent"].clone(),
+                Ok(_) => continue,
                 Err(error) => info["channel_error"] = json!(error),
             }
             info["ready"] = json!(false);
