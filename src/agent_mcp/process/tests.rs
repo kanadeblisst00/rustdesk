@@ -109,9 +109,22 @@ fn observed_log_rejects_replacement_before_open() {
     let (job, logs) = store.observe("replace").unwrap();
     std::fs::rename(&path, dir.join("old.log")).unwrap();
     std::fs::write(&path, b"two").unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTimesExt;
+        let created = std::fs::metadata(dir.join("old.log"))
+            .unwrap()
+            .created()
+            .unwrap();
+        let replacement = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        replacement
+            .set_times(std::fs::FileTimes::new().set_created(created))
+            .unwrap();
+    }
     let args = json!({"job_id":"replace","stream":"stdout"});
     let page = store::read_log_page(&logs, &job, &args);
     assert_eq!(page.unwrap_err(), "Log changed since observation");
+    assert_eq!(store.call("read_process_output", &args).unwrap()["text"], "two");
 }
 
 #[test]

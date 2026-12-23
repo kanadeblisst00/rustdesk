@@ -185,7 +185,7 @@ impl Store {
         let logs = Logs::capture(dir, &state)?;
         let dir = &logs.dir;
         for (stream, log) in STREAMS.into_iter().zip(&logs.streams) {
-            state[format!("{stream}_bytes")] = json!(log.file.as_ref().map_or(0, fs::Metadata::len));
+            state[format!("{stream}_bytes")] = json!(log.file.as_ref().map_or(0, LogMetadata::len));
             if let Some(bounds) = &log.tail {
                 state[format!("{stream}_bytes")] = bounds["total_bytes"].clone();
                 state[format!("{stream}_retained_ranges")] = json!([[0,bounds["prefix_bytes"]],
@@ -379,9 +379,57 @@ impl Store {
 
 const STREAMS: [&str; 3] = ["stdout", "stderr", "setup"];
 
+#[cfg(not(windows))]
+pub(super) type LogMetadata = fs::Metadata;
+#[cfg(not(windows))]
+use fs::metadata as log_metadata;
+
+// NTFS can reuse the creation time when a log is renamed and replaced.
+#[cfg(windows)]
+pub(super) struct LogMetadata {
+    identity: (u32, u32, u32),
+    size: u64,
+}
+
+#[cfg(windows)]
+impl LogMetadata {
+    fn from_file(file: &File) -> std::io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION},
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+            .map_err(std::io::Error::other)?;
+        Ok(Self {
+            identity: (
+                info.dwVolumeSerialNumber,
+                info.nFileIndexHigh,
+                info.nFileIndexLow,
+            ),
+            size: (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
+        })
+    }
+
+    fn len(&self) -> u64 {
+        self.size
+    }
+}
+
+#[cfg(windows)]
+fn log_metadata(path: impl AsRef<Path>) -> std::io::Result<LogMetadata> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .open(path)?;
+    LogMetadata::from_file(&file)
+}
+
 #[derive(Default)]
 struct Log {
-    file: Option<fs::Metadata>,
+    file: Option<LogMetadata>,
     tail: Option<Value>,
 }
 
@@ -394,7 +442,7 @@ impl Logs {
     pub(super) fn capture(dir: PathBuf, state: &Value) -> Result<Self, String> {
         let mut streams: [Log; 3] = Default::default();
         for (stream, log) in STREAMS.into_iter().zip(&mut streams) {
-            log.file = match fs::metadata(dir.join(format!("{stream}.log"))) {
+            log.file = match log_metadata(dir.join(format!("{stream}.log"))) {
                 Ok(meta) => Some(meta),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e.to_string()),
@@ -467,7 +515,7 @@ pub(super) fn read_log_page(logs: &Logs, state: &Value, args: &Value) -> Result<
 
 pub(super) fn read_bytes(
     path: &Path,
-    expected: Option<&fs::Metadata>,
+    expected: Option<&LogMetadata>,
     total: u64,
     offset: u64,
     count: u64,
@@ -476,6 +524,9 @@ pub(super) fn read_bytes(
     let mut data = Vec::new();
     match File::open(path) {
         Ok(mut file) => {
+            #[cfg(windows)]
+            let meta = LogMetadata::from_file(&file).map_err(|e| e.to_string())?;
+            #[cfg(not(windows))]
             let meta = file.metadata().map_err(|e| e.to_string())?;
             if expected.is_some_and(|previous| !same_file(previous, &meta) || previous.len() > meta.len())
                 || (expected.is_none() && total > 0)
@@ -487,7 +538,7 @@ pub(super) fn read_bytes(
             file.take(count)
                 .read_to_end(&mut data)
                 .map_err(|e| e.to_string())?;
-            let current = fs::metadata(path).map_err(|e| e.to_string())?;
+            let current = log_metadata(path).map_err(|e| e.to_string())?;
             if !same_file(&meta, &current)
                 || meta.len() < total
                 || current.len() < meta.len()
@@ -503,13 +554,17 @@ pub(super) fn read_bytes(
     Ok(data)
 }
 
-fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+fn same_file(a: &LogMetadata, b: &LogMetadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         (a.dev(), a.ino()) == (b.dev(), b.ino())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        a.identity == b.identity
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         matches!((a.created(), b.created()), (Ok(first), Ok(second)) if first == second)
     }

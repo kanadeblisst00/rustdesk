@@ -103,7 +103,7 @@ pub(super) fn read(
     state: &Value,
     args: &Value,
     expected: &Value,
-    file: Option<&fs::Metadata>,
+    file: Option<&store::LogMetadata>,
 ) -> Result<Value, String> {
     let stream = args["stream"].as_str().ok_or("Missing stream")?;
     let path = dir.join(format!("{stream}.tail"));
