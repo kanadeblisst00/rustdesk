@@ -1,39 +1,88 @@
 use hbb_common::{message_proto::Message, protobuf::UnknownValueRef};
-use rustdesk_agent_mcp::automation::{MAX_WIRE_BYTES, WIRE_FIELD, WIRE_VERSION};
+use rustdesk_agent_mcp::{automation, process};
 use serde_json::Value;
 
-// Private, versioned protobuf extension: old peers ignore this unknown field.
-// Keep it outside the upstream oneof; no hbb_common submodule modification is needed.
-pub(super) fn encode(value: &Value) -> Result<Message, String> {
-    let data = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-    if data.len() > MAX_WIRE_BYTES {
-        return Err("UIA message exceeds 1 MiB".into());
+pub(super) struct Envelope {
+    field: u32,
+    limit: usize,
+    version: &'static str,
+    too_large: &'static str,
+    mixed: &'static str,
+    wrong_type: &'static str,
+    invalid_protocol: &'static str,
+}
+
+const UIA: Envelope = Envelope {
+    field: automation::WIRE_FIELD,
+    limit: automation::MAX_WIRE_BYTES,
+    version: automation::WIRE_VERSION,
+    too_large: "UIA message exceeds 1 MiB",
+    mixed: "UIA envelope cannot contain another message",
+    wrong_type: "Invalid UIA wire type",
+    invalid_protocol: "Unsupported UIA protocol",
+};
+
+pub(super) const PROCESS: Envelope = Envelope {
+    field: process::WIRE_FIELD,
+    limit: process::MAX_WIRE_BYTES,
+    version: process::WIRE_VERSION,
+    too_large: "Process message exceeds 1 MiB",
+    mixed: "Mixed process message",
+    wrong_type: "Invalid process wire type",
+    invalid_protocol: "Invalid process protocol or request ID",
+};
+
+impl Envelope {
+    pub(super) fn encode(&self, value: &Value) -> Result<Message, String> {
+        let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+        if bytes.len() > self.limit {
+            return Err(self.too_large.into());
+        }
+        let mut msg = Message::new();
+        msg.special_fields
+            .mut_unknown_fields()
+            .add_length_delimited(self.field, bytes);
+        Ok(msg)
     }
-    let mut msg = Message::new();
-    msg.special_fields
-        .mut_unknown_fields()
-        .add_length_delimited(WIRE_FIELD, data);
-    Ok(msg)
+
+    pub(super) fn decode(&self, msg: &Message) -> Option<Result<Value, String>> {
+        let field = msg.special_fields.unknown_fields().get(self.field)?;
+        Some((|| {
+            if msg.union.is_some() {
+                return Err(self.mixed.into());
+            }
+            let UnknownValueRef::LengthDelimited(bytes) = field else {
+                return Err(self.wrong_type.into());
+            };
+            if bytes.len() > self.limit {
+                return Err(self.too_large.into());
+            }
+            let value: Value = serde_json::from_slice(bytes).map_err(|e| {
+                if self.field == automation::WIRE_FIELD {
+                    "Invalid UIA JSON".to_owned()
+                } else {
+                    e.to_string()
+                }
+            })?;
+            if value["protocol"] != self.version
+                || (self.field == process::WIRE_FIELD
+                    && !value["id"]
+                        .as_str()
+                        .is_some_and(|id| (1..=64).contains(&id.len())))
+            {
+                return Err(self.invalid_protocol.into());
+            }
+            Ok(value)
+        })())
+    }
+}
+
+pub(super) fn encode(value: &Value) -> Result<Message, String> {
+    UIA.encode(value)
 }
 
 pub(super) fn decode(msg: &Message) -> Option<Result<Value, String>> {
-    let field = msg.special_fields.unknown_fields().get(WIRE_FIELD)?;
-    Some((|| {
-        if msg.union.is_some() {
-            return Err("UIA envelope cannot contain another message".into());
-        }
-        let UnknownValueRef::LengthDelimited(data) = field else {
-            return Err("Invalid UIA wire type".into());
-        };
-        if data.len() > MAX_WIRE_BYTES {
-            return Err("UIA message exceeds 1 MiB".into());
-        }
-        let value: Value = serde_json::from_slice(data).map_err(|_| "Invalid UIA JSON")?;
-        if value.get("protocol").and_then(Value::as_str) != Some(WIRE_VERSION) {
-            return Err("Unsupported UIA protocol".into());
-        }
-        Ok(value)
-    })())
+    UIA.decode(msg)
 }
 
 #[cfg(test)]
@@ -43,7 +92,7 @@ mod tests {
     use serde_json::json;
     #[test]
     fn round_trip_without_changing_upstream_protocol() {
-        let value = json!({"protocol":WIRE_VERSION,"id":"test","operation":"tree"});
+        let value = json!({"protocol":automation::WIRE_VERSION,"id":"test","operation":"tree"});
         let encoded = encode(&value).unwrap().write_to_bytes().unwrap();
         let parsed = Message::parse_from_bytes(&encoded).unwrap();
         assert!(parsed.union.is_none());
@@ -52,5 +101,40 @@ mod tests {
         let mut mixed = encode(&value).unwrap();
         mixed.set_key_event(Default::default());
         assert!(decode(&mixed).unwrap().is_err());
+    }
+
+    #[test]
+    fn extension_fields_versions_and_request_ids_are_independent() {
+        let request = json!({"protocol":process::WIRE_VERSION,"id":"a".repeat(64),"receipts":true});
+        let bytes = PROCESS.encode(&request).unwrap().write_to_bytes().unwrap();
+        let mut parsed = Message::parse_from_bytes(&bytes).unwrap();
+        assert!(decode(&parsed).is_none());
+        assert_eq!(PROCESS.decode(&parsed).unwrap().unwrap(), request);
+        parsed.set_key_event(Default::default());
+        assert!(PROCESS.decode(&parsed).unwrap().is_err());
+        for id in ["".to_owned(), "x".repeat(65)] {
+            let msg = PROCESS
+                .encode(&json!({"protocol":process::WIRE_VERSION,"id":id}))
+                .unwrap();
+            assert!(PROCESS.decode(&msg).unwrap().is_err());
+        }
+        for envelope in [UIA, PROCESS] {
+            let wrong = envelope
+                .encode(&json!({"protocol":"unknown","id":"x"}))
+                .unwrap();
+            assert!(envelope.decode(&wrong).unwrap().is_err());
+            let mut bad = Message::new();
+            bad.special_fields
+                .mut_unknown_fields()
+                .add_varint(envelope.field, 42);
+            assert!(envelope.decode(&bad).unwrap().is_err());
+            assert!(envelope.encode(&json!("x".repeat(envelope.limit))).is_err());
+            let mut oversized = Message::new();
+            oversized
+                .special_fields
+                .mut_unknown_fields()
+                .add_length_delimited(envelope.field, vec![0; envelope.limit + 1]);
+            assert!(envelope.decode(&oversized).unwrap().is_err());
+        }
     }
 }

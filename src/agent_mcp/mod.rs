@@ -50,6 +50,7 @@ static STATUS: Mutex<String> = Mutex::new(String::new());
 
 #[derive(Default)]
 pub(super) struct SessionState {
+    generation: std::sync::atomic::AtomicU64,
     readiness: readiness::State,
     events: Events,
     operation: Mutex<()>,
@@ -66,6 +67,28 @@ pub(super) struct SessionState {
     automation: automation::State,
     process: process::State,
     headless: bool,
+}
+
+impl SessionState {
+    fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn connection_ready(&self) {
+        // Reconnect keeps the UI UUID. In-flight process requests retain their receipt evidence.
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.frame.lock().unwrap().take();
+        self.requested_display.lock().unwrap().take();
+        self.pending_screenshot.lock().unwrap().take();
+        self.clipboard.lock().unwrap().take();
+        self.directory.lock().unwrap().take();
+        terminal::reconnected(self);
+        self.jobs.lock().unwrap().clear();
+        self.overwrites.lock().unwrap().clear();
+        self.automation.reset();
+        self.readiness.reset();
+    }
 }
 
 fn states() -> &'static Mutex<HashMap<SessionID, Arc<SessionState>>> {
@@ -293,7 +316,7 @@ impl Backend for DesktopBackend {
             }
             return session::connect(args);
         }
-        use rustdesk_agent_mcp::catalog::{lookup, Route};
+        use rustdesk_agent_mcp::catalog::{lookup, Access, Route};
         let tool = lookup(name).ok_or("Unknown tool")?;
         if tool.route == Route::Recovery {
             writable()?;
@@ -303,7 +326,7 @@ impl Backend for DesktopBackend {
             SessionID::parse_str(string(args, "session")?).map_err(|_| "Invalid session UUID")?;
         let s = session::get(id)?;
         let state = track(id, false)?;
-        let read_only = tool.read_only;
+        let read_only = tool.access == Access::Read;
         if !read_only {
             writable()?;
         }
@@ -343,18 +366,24 @@ impl Backend for DesktopBackend {
         }
         let queued_at = Instant::now();
         let _queued = if s.is_default() {
-            let generation = state.automation.generation();
-            Some(state.desktop_operation.acquire(Duration::from_secs(10), || {
-                ensure_enabled()?;
-                let current = session::get(id)?;
-                if !Arc::ptr_eq(&s, &current) || generation != state.automation.generation() {
-                    return Err("Connection changed while waiting; observe before retrying".into());
-                }
-                if !read_only {
-                    writable()?;
-                }
-                Ok(())
-            })?)
+            let generation = state.generation();
+            Some(
+                state
+                    .desktop_operation
+                    .acquire(Duration::from_secs(10), || {
+                        ensure_enabled()?;
+                        let current = session::get(id)?;
+                        if !Arc::ptr_eq(&s, &current) || generation != state.generation() {
+                            return Err(
+                                "Connection changed while waiting; observe before retrying".into(),
+                            );
+                        }
+                        if !read_only {
+                            writable()?;
+                        }
+                        Ok(())
+                    })?,
+            )
         } else {
             None
         };
@@ -374,7 +403,7 @@ impl Backend for DesktopBackend {
             return Ok(result);
         }
         if name == "mouse_drag" && flag(args, "screenshot_after") {
-            let generation = state.automation.generation();
+            let generation = state.generation();
             let mut result = desktop::input(&s, &state, name, args)?;
             actions::attach_evidence(id, &s, &state, args, generation, &mut result);
             return Ok(result);
@@ -450,17 +479,7 @@ pub fn event(id: SessionID, name: &str, data: &impl serde::Serialize) {
         return;
     };
     if name == "connection_ready" {
-        // A reconnect keeps the UI UUID, but cached observations belong to the old transport.
-        state.frame.lock().unwrap().take();
-        state.requested_display.lock().unwrap().take();
-        state.pending_screenshot.lock().unwrap().take();
-        state.clipboard.lock().unwrap().take();
-        state.directory.lock().unwrap().take();
-        terminal::reconnected(&state);
-        state.jobs.lock().unwrap().clear();
-        state.overwrites.lock().unwrap().clear();
-        state.automation.reset();
-        state.readiness.reset();
+        state.connection_ready();
     }
     let data = match serde_json::to_value(data) {
         Ok(data) => data,

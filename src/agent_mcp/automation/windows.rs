@@ -69,15 +69,7 @@ pub(super) fn foreground(
     s: &FlutterSession,
     state: &SessionState,
 ) -> Result<Value, String> {
-    request(
-        id,
-        s,
-        &state.automation,
-        state.automation.generation.load(Ordering::SeqCst),
-        "foreground",
-        None,
-        None,
-    )
+    request(id, s, state, state.generation(), "foreground", None, None)
 }
 
 pub(in crate::agent_mcp) fn assert_foreground(
@@ -101,10 +93,10 @@ pub(super) fn call(
     name: &str,
     args: &Map<String, Value>,
 ) -> ToolResult {
-    let generation = state.automation.generation.load(Ordering::SeqCst);
+    let generation = state.generation();
     let registry = &state.automation.windows;
     if name == "list_windows" {
-        let result = request(id, s, &state.automation, generation, "windows", None, None)?;
+        let result = request(id, s, state, generation, "windows", None, None)?;
         let windows = result["windows"]
             .as_array()
             .filter(|v| v.len() <= 128)
@@ -143,13 +135,13 @@ pub(super) fn call(
     let action = request(
         id,
         s,
-        &state.automation,
+        state,
         generation,
         "focus_window",
         Some(&target),
         None,
     )?;
-    check(id, s, &state.automation, generation)?;
+    check(id, s, state, generation)?;
     let focused =
         action["focused"] == true && model::same_window(&target, &action["active_window"]);
     let mut result = success(

@@ -11,11 +11,11 @@ pub(super) fn call(
         return Err("A desktop session is required".into());
     }
     let prepared = rustdesk_agent_mcp::actions::prepare(&id.to_string(), args)?;
-    let generation = state.automation.generation();
+    let generation = state.generation();
     let deadline = Instant::now() + Duration::from_secs(35);
     let check = || -> Result<(), String> {
         writable()?;
-        automation::check(id, s, &state.automation, generation)?;
+        automation::check(id, s, state, generation)?;
         if Instant::now() >= deadline {
             return Err("Batch time budget exhausted; remaining actions were not queued".into());
         }
@@ -80,7 +80,7 @@ pub(super) fn attach_evidence(
 ) {
     if flag(args, "screenshot_after") {
         std::thread::sleep(Duration::from_millis(number(args, "settle_ms", 200) as u64));
-        let shot = automation::check(id, s, &state.automation, generation).and_then(|_| {
+        let shot = automation::check(id, s, state, generation).and_then(|_| {
             automation::fresh_shot(
                 id,
                 s,

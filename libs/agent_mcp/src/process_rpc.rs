@@ -16,8 +16,56 @@ pub fn timeout(operation: &str, args: &Map<String, Value>) -> Duration {
     }
 }
 
-pub fn failure(operation: &str, request_id: &str, args: &Map<String, Value>, delivery: &str,
-    kind: &str, message: &str) -> String {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    NotSent,
+    Queued,
+    RemoteReceived,
+}
+
+impl Delivery {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NotSent => "not_sent",
+            Self::Queued => "queued",
+            Self::RemoteReceived => "remote_received",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum FailureKind {
+    AuthRequired,
+    Disconnected,
+    Capacity,
+    InvalidRequest,
+    CapabilityMismatch,
+    RemoteError,
+    Timeout,
+}
+
+impl FailureKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::AuthRequired => "session_auth_required",
+            Self::Disconnected => "session_disconnected",
+            Self::Capacity => "local_request_capacity",
+            Self::InvalidRequest => "invalid_request",
+            Self::CapabilityMismatch => "remote_capability_mismatch",
+            Self::RemoteError => "remote_operation_error",
+            Self::Timeout => "remote_request_timeout",
+        }
+    }
+}
+
+pub fn failure(
+    operation: &str,
+    request_id: &str,
+    args: &Map<String, Value>,
+    delivery: Delivery,
+    kind: FailureKind,
+    message: &str,
+) -> String {
     let recovery = match operation {
         "run_process" | "run_workspace_process" | "run_workspace_bundle" => "Reconnect to the SAME device and OS identity and query the SAME job_id. Never submit a replacement job automatically.",
         "write_workspace_file" => "Query get_workspace_upload with the SAME workspace_id, path, total_bytes and sha256. Confirm next_offset or the final hash before resending the identical chunk. Never change the destination or replacement hash automatically.",
@@ -32,12 +80,14 @@ pub fn failure(operation: &str, request_id: &str, args: &Map<String, Value>, del
         | "get_workspace_download" | "read_workspace_download" => "Reconnect to the SAME device and OS identity and repeat the read-only observation. A missing reply does not cancel a durable job.",
         _ => "Inspect the SAME resource after reconnect. Do not infer that the operation failed or automatically repeat a mutation after a missing reply.",
     };
-    format!("{PREFIX}{}", json!({"kind":kind,"message":message,"operation":operation,
+    format!(
+        "{PREFIX}{}",
+        json!({"kind":kind.label(),"message":message,"operation":operation,
         "request_id":request_id,"job_id":args.get("job_id"),"workspace_id":args.get("workspace_id"),
         "probe_id":args.get("probe_id"),"transfer_id":args.get("transfer_id"),
-        "delivery_state":delivery,"request_dispatched":delivery != "not_sent",
-        "remote_received":if delivery == "remote_received" {json!(true)} else {Value::Null},
-        "outcome":if delivery == "not_sent" {"not_started"} else {"unknown"},
+        "delivery_state":delivery.label(),"request_dispatched":delivery != Delivery::NotSent,
+        "remote_received":if delivery == Delivery::RemoteReceived {json!(true)} else {Value::Null},
+        "outcome":if delivery == Delivery::NotSent {"not_started"} else {"unknown"},
         "retryable":false,"request_replayed":false,"recovery":recovery}))
 }
 
@@ -71,13 +121,30 @@ mod tests {
     #[test]
     fn receipts_distinguish_queue_from_remote_acceptance_without_leaking_arguments() {
         let args = json!({"job_id":"same-job","env":[{"name":"KEY","value":"private"}]});
-        for delivery in ["not_sent", "queued", "remote_received"] {
-            let error = failure("run_process", "request", args.as_object().unwrap(), delivery,
-                "remote_request_timeout", "Deadline expired");
+        for delivery in [
+            Delivery::NotSent,
+            Delivery::Queued,
+            Delivery::RemoteReceived,
+        ] {
+            let error = failure(
+                "run_process",
+                "request",
+                args.as_object().unwrap(),
+                delivery,
+                FailureKind::Timeout,
+                "Deadline expired",
+            );
             assert!(!error.contains("private"));
             let detail = details(&error).unwrap();
-            assert_eq!(detail["request_dispatched"], delivery != "not_sent");
-            assert_eq!(detail["remote_received"], if delivery == "remote_received" {json!(true)} else {Value::Null});
+            assert_eq!(detail["request_dispatched"], delivery != Delivery::NotSent);
+            assert_eq!(
+                detail["remote_received"],
+                if delivery == Delivery::RemoteReceived {
+                    json!(true)
+                } else {
+                    Value::Null
+                }
+            );
             assert_eq!(detail["job_id"], "same-job");
             assert_eq!(detail["request_id"], "request");
             assert_eq!(detail["retryable"], false);
@@ -130,8 +197,8 @@ mod tests {
             "read_process_output",
             "only-request",
             args.as_object().unwrap(),
-            "remote_received",
-            "remote_operation_error",
+            Delivery::RemoteReceived,
+            FailureKind::RemoteError,
             message,
         );
         let detail = details(&error).unwrap();

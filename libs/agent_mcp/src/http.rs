@@ -210,30 +210,12 @@ async fn handle(
                 .into_response()
         }
     };
-    let waiting = message["method"] == "tools/call"
-        && match message["params"]["name"].as_str() {
-            Some("wait_for_event" | "wait_for_process" | "wait_for_session_ready") => true,
-            Some("run_workspace_bundle") => true,
-            Some("run_process" | "run_workspace_process") => {
-                message["params"]["arguments"]["wait_ms"].as_u64().unwrap_or(0) > 0
-            }
-            _ => false,
-        };
-    let slots = if waiting {
-        state.wait_slots
-    } else {
-        state.slots
-    };
-    #[cfg(feature = "local")]
-    let slots = if message["method"] == "tools/call"
-        && message
-            .pointer("/params/name")
-            .and_then(serde_json::Value::as_str)
-            == Some("stop_local")
-    {
-        state.stop_slots
-    } else {
-        slots
+    use crate::catalog::{request_lane, Lane};
+    let slots = match request_lane(&message) {
+        Lane::Wait => state.wait_slots,
+        #[cfg(feature = "local")]
+        Lane::Stop => state.stop_slots,
+        Lane::Control | Lane::WaitIfRequested => state.slots,
     };
     let Ok(permit) = slots.try_acquire_owned() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();

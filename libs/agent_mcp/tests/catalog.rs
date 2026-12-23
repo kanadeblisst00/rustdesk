@@ -58,7 +58,7 @@ fn public_order_routes_and_permissions_are_stable() {
         );
         let read = in_group(READ_ONLY);
         let registered = catalog::lookup(name).unwrap();
-        assert_eq!(registered.read_only, read, "{name}");
+        assert_eq!(registered.access == catalog::Access::Read, read, "{name}");
         assert_eq!(&registered.definition, tool, "{name}");
         assert_eq!(
             tool["annotations"],
@@ -153,5 +153,19 @@ fn registry_is_shared_but_list_results_are_isolated() {
             .split_whitespace()
             .chain(WORKSPACE.split_whitespace())
             .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn controller_recovery_cannot_be_dispatched_as_a_peer_operation() {
+    let args = json!({"device_id":"example"});
+    process::validate("recover_processes", &args).unwrap();
+    assert!(process::validate_peer_operation("recover_processes", &args).is_err());
+    process::validate_peer_operation("get_process_capabilities", &json!({"session":"s"})).unwrap();
+    assert!(process::validate_peer_operation("get_capabilities", &json!({})).is_err());
+    assert_eq!(
+        process::validate_peer_operation("reconcile_process", &json!({"session":"s","job_id":"j"}))
+            .is_ok(),
+        cfg!(windows)
     );
 }

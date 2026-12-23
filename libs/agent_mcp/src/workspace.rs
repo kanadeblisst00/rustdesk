@@ -2,7 +2,7 @@ use crate::catalog::Route;
 use crate::process::{command_properties, id_schema, session_tool};
 use serde_json::{json, Value};
 
-pub(crate) fn definitions() -> Vec<Value> {
+pub(crate) fn definitions() -> Vec<crate::catalog::Definition> {
     let id = id_schema();
     let mut result = Vec::new();
     for (name, description, read, properties, required) in [
@@ -56,7 +56,7 @@ pub(crate) fn definitions() -> Vec<Value> {
         command,
         vec!["session", "workspace_id", "job_id", "executable", "files"],
     );
-    let props = &mut bundle["inputSchema"]["properties"];
+    let props = &mut bundle.public["inputSchema"]["properties"];
     let path=json!({"type":"string","minLength":1,"maxLength":160});
     props["files"]=json!({"type":"array","minItems":1,"maxItems":8,"description":"Each path is source/filename, one ASCII filename without subdirectories.","items":{"type":"object","additionalProperties":false,"required":["path","text"],"properties":{"path":path,"text":{"type":"string","maxLength":16384}}}});
     props["artifacts"]=json!({"type":"array","minItems":0,"maxItems":8,"description":"Explicit artifacts/filename paths.","items":path});

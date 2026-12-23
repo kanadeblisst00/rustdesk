@@ -1,4 +1,4 @@
-use crate::catalog::Route;
+use crate::catalog::{Access, Definition, Route};
 use serde_json::{json, Map, Value};
 
 pub const WIRE_FIELD: u32 = 50002;
@@ -29,12 +29,20 @@ pub(crate) fn session_tool(
     read: bool,
     mut properties: Map<String, Value>,
     mut required: Vec<&str>,
-) -> Value {
-    properties.insert("session".into(), json!({"type":"string","minLength":1,"maxLength":36}));
+) -> Definition {
+    properties.insert(
+        "session".into(),
+        json!({"type":"string","minLength":1,"maxLength":36}),
+    );
     if !required.contains(&"session") {
         required.push("session");
     }
-    json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},"annotations":{"readOnlyHint":read,"destructiveHint":!read,"openWorldHint":true}})
+    Definition::new(
+        name,
+        description,
+        read,
+        json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
+    )
 }
 
 pub(crate) fn command_properties() -> Map<String, Value> {
@@ -51,7 +59,7 @@ pub(crate) fn command_properties() -> Map<String, Value> {
     properties
 }
 
-pub(crate) fn definitions() -> Vec<Value> {
+pub(crate) fn definitions() -> Vec<Definition> {
     let id = id_schema();
     let mut result = vec![session_tool(
         "run_process",
@@ -106,9 +114,12 @@ pub(crate) fn definitions() -> Vec<Value> {
     result
 }
 
-pub(crate) fn recovery_tool() -> Value {
+pub(crate) fn recovery_tool() -> Definition {
     let id = id_schema();
-    json!({"name":"recover_processes","description":"Find retained jobs by device_id, using its authenticated terminal OS identity. By default opens a headless terminal connection or reconnects a disconnected transport once; authentication/2FA/approval is never bypassed. Does not submit/replay/cancel commands. Optional job_id returns its status and recent bounded logs. reconnect:false only uses an existing session. Returns connection and observation separately; unavailable remote state is never reported as job failure.","inputSchema":{"type":"object","properties":{"device_id":{"type":"string","minLength":1,"maxLength":256},"job_id":id,"reconnect":{"type":"boolean"},"force_relay":{"type":"boolean"},"timeout_ms":{"type":"integer","minimum":100,"maximum":30000}},"required":["device_id"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true}})
+    Definition {
+        access: Access::Write,
+        public: json!({"name":"recover_processes","description":"Find retained jobs by device_id, using its authenticated terminal OS identity. By default opens a headless terminal connection or reconnects a disconnected transport once; authentication/2FA/approval is never bypassed. Does not submit/replay/cancel commands. Optional job_id returns its status and recent bounded logs. reconnect:false only uses an existing session. Returns connection and observation separately; unavailable remote state is never reported as job failure.","inputSchema":{"type":"object","properties":{"device_id":{"type":"string","minLength":1,"maxLength":256},"job_id":id,"reconnect":{"type":"boolean"},"force_relay":{"type":"boolean"},"timeout_ms":{"type":"integer","minimum":100,"maximum":30000}},"required":["device_id"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true}}),
+    }
 }
 
 pub fn tools() -> Vec<Value> {
@@ -122,6 +133,15 @@ pub fn tools() -> Vec<Value> {
 pub fn is_tool(name: &str) -> bool {
     crate::catalog::lookup(name)
         .is_some_and(|t| matches!(t.route, Route::Process | Route::Workspace))
+}
+
+pub fn validate_peer_operation(operation: &str, arguments: &Value) -> Result<(), String> {
+    if operation != "get_process_capabilities"
+        && (!is_tool(operation) || (!cfg!(windows) && operation == "reconcile_process"))
+    {
+        return Err("Unknown process operation".into());
+    }
+    validate(operation, arguments)
 }
 
 pub fn validate(operation: &str, arguments: &Value) -> Result<(), String> {

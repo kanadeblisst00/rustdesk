@@ -1,7 +1,6 @@
 use super::*;
 use crate::{client::Data, flutter::FlutterSession};
 use rustdesk_agent_mcp::automation as model;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 mod evidence;
 pub(super) mod windows;
@@ -23,16 +22,11 @@ pub(super) struct State {
     pending: Mutex<Option<Pending>>,
     snapshot: Mutex<Option<Snapshot>>,
     unavailable: Mutex<Option<(Instant, String, String)>>,
-    generation: AtomicU64,
     windows: windows::State,
 }
 
 impl State {
-    pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::SeqCst)
-    }
     pub fn reset(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
         self.pending.lock().unwrap().take();
         self.snapshot.lock().unwrap().take();
         self.unavailable.lock().unwrap().take();
@@ -92,11 +86,11 @@ pub(crate) fn response(peer_id: &str, msg: &hbb_common::message_proto::Message) 
 pub(super) fn check(
     id: SessionID,
     s: &FlutterSession,
-    state: &State,
+    state: &SessionState,
     generation: u64,
 ) -> Result<(), String> {
     let current = session::get(id)?;
-    if !Arc::ptr_eq(s, &current) || state.generation.load(Ordering::SeqCst) != generation {
+    if !Arc::ptr_eq(s, &current) || state.generation() != generation {
         return Err("Connection changed; observe the remote desktop again".into());
     }
     session::ready(s)
@@ -105,7 +99,7 @@ pub(super) fn check(
 fn request(
     id: SessionID,
     s: &FlutterSession,
-    state: &State,
+    state: &SessionState,
     generation: u64,
     operation: &str,
     element: Option<&Value>,
@@ -141,17 +135,18 @@ fn request(
     }
     model::validate_request(&payload)?;
     let msg = wire::encode(&payload)?;
-    *state.pending.lock().unwrap() = Some(Pending {
+    *state.automation.pending.lock().unwrap() = Some(Pending {
         id: request_id,
         result: None,
     });
-    let _guard = PendingGuard(state);
+    let _guard = PendingGuard(&state.automation);
     check(id, s, state, generation)?;
     session::send(s, Data::Message(msg))?;
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         check(id, s, state, generation)?;
         if let Some(result) = state
+            .automation
             .pending
             .lock()
             .unwrap()
@@ -195,8 +190,8 @@ fn tree(
         let mut raw = request(
             id,
             s,
-            &state.automation,
-            state.automation.generation.load(Ordering::SeqCst),
+            state,
+            state.generation(),
             if scope == "taskbar" {
                 "taskbar_tree"
             } else {
@@ -413,7 +408,7 @@ fn verify(
     if screenshot || include_uia {
         std::thread::sleep(Duration::from_millis(number(args, "settle_ms", 0) as u64));
     }
-    if let Err(reason) = check(id, s, &state.automation, generation) {
+    if let Err(reason) = check(id, s, state, generation) {
         let mut result = success(json!({"action":action,"action_error":error,
             "verification":{"error":reason,"uia_changed":null,"new_frame":false,"task_success":null},
             "guidance":"Connection changed; do not automatically retry the action"}));
@@ -483,7 +478,7 @@ pub(super) fn call(
     if !s.is_default() {
         return Err("A desktop session is required".into());
     }
-    let generation = state.automation.generation.load(Ordering::SeqCst);
+    let generation = state.generation();
     let display = desktop::display(s, state, args);
     let timeout = number(args, "timeout_ms", 3000);
     if matches!(
@@ -504,15 +499,7 @@ pub(super) fn call(
         }
         model::steps::validate(&batch)?;
         state.automation.snapshot.lock().unwrap().take();
-        let reply = request(
-            id,
-            s,
-            &state.automation,
-            generation,
-            "run_ui_steps",
-            Some(&batch),
-            None,
-        )?;
+        let reply = request(id, s, state, generation, "run_ui_steps", Some(&batch), None)?;
         let failed = reply.get("failed_index").is_some();
         let mut result = success(reply);
         if failed {
@@ -531,11 +518,11 @@ pub(super) fn call(
             args.get("action").and_then(Value::as_str).unwrap_or("auto")
         };
         let operation = pattern(&element, requested)?;
-        check(id, s, &state.automation, generation)?;
+        check(id, s, state, generation)?;
         let action = request(
             id,
             s,
-            &state.automation,
+            state,
             generation,
             operation,
             Some(&element),
@@ -556,7 +543,7 @@ pub(super) fn call(
     } else {
         tree(id, s, state, display, scope)
     };
-    check(id, s, &state.automation, generation)?;
+    check(id, s, state, generation)?;
     if name == "get_ui_tree" {
         return Ok(success(present_tree(uia, args)));
     }
@@ -566,7 +553,7 @@ pub(super) fn call(
         .unwrap_or_default();
     if name != "click_text" {
         let shot = fresh_shot(id, s, state, display, timeout)?;
-        check(id, s, &state.automation, generation)?;
+        check(id, s, state, generation)?;
         if name == "get_ui_state" {
             return Ok(with_image(
                 json!({"screen":shot["structuredContent"],"uia":uia}),
@@ -594,7 +581,7 @@ pub(super) fn call(
                     success(data)
                 } else if evidence(args, "return_screenshot") {
                     let shot = fresh_shot(id, s, state, display, timeout)?;
-                    check(id, s, &state.automation, generation)?;
+                    check(id, s, state, generation)?;
                     data["screen"] = shot["structuredContent"].clone();
                     with_image(data, &shot)
                 } else {
@@ -624,15 +611,7 @@ pub(super) fn call(
             display,
         )?;
         let operation = pattern(&element, "auto")?;
-        request(
-            id,
-            s,
-            &state.automation,
-            generation,
-            operation,
-            Some(&element),
-            None,
-        )
+        request(id, s, state, generation, operation, Some(&element), None)
     } else {
         // Re-observe before coordinate input because UIA rectangles may move.
         fresh_shot(id, s, state, display, timeout.min(3000))?;
@@ -673,7 +652,7 @@ pub(super) fn call(
             + b["width"].as_f64().ok_or("Invalid target bounds")? / 2.0;
         let y = b["y"].as_f64().ok_or("Invalid target bounds")?
             + b["height"].as_f64().ok_or("Invalid target bounds")? / 2.0;
-        check(id, s, &state.automation, generation)?;
+        check(id, s, state, generation)?;
         desktop::input(s, state, "mouse_click", json!({"display":display,"x":x.floor() as i64,"y":y.floor() as i64,"button":"left","clicks":1}).as_object().ok_or("Invalid click")?)
     };
     Ok(verify(
@@ -720,27 +699,28 @@ mod tests {
 
     #[test]
     fn snapshot_ids_are_session_display_and_generation_scoped() {
-        let state = State::default();
+        let session = SessionState::default();
+        let state = &session.automation;
         *state.snapshot.lock().unwrap() = Some(Snapshot {
             captured: Instant::now(),
             display: 1,
             raw: json!({"elements":[]}),
             elements: HashMap::from([("token".into(), json!({"element_id":"runtime"}))]),
         });
-        assert!(raw_target(&state, "token", 1).is_ok());
-        assert!(raw_target(&state, "token", 0).is_err());
-        assert!(raw_target(&state, "another-session-token", 1).is_err());
+        assert!(raw_target(state, "token", 1).is_ok());
+        assert!(raw_target(state, "token", 0).is_err());
+        assert!(raw_target(state, "another-session-token", 1).is_err());
         state.snapshot.lock().unwrap().as_mut().unwrap().captured =
             Instant::now() - Duration::from_secs(31);
-        assert!(raw_target(&state, "token", 1).is_err());
+        assert!(raw_target(state, "token", 1).is_err());
         *state.pending.lock().unwrap() = Some(Pending {
             id: "old".into(),
             result: None,
         });
-        state.reset();
+        session.connection_ready();
         assert!(state.pending.lock().unwrap().is_none());
         assert!(state.snapshot.lock().unwrap().is_none());
-        assert_eq!(state.generation.load(Ordering::SeqCst), 1);
+        assert_eq!(session.generation(), 1);
     }
     #[test]
     fn selects_patterns_and_rejects_unsafe_targets() {

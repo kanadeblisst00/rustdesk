@@ -23,7 +23,7 @@ pub(crate) fn response(peer: &str, files: bool, message: &hbb_common::message_pr
     for id in session.agent_session_ids() {
         let state = states().lock().unwrap().get(&id).cloned();
         if let Some(state) = state {
-            state.readiness.acknowledge(state.automation.generation(),probe.time);
+            state.readiness.acknowledge(state.generation(), probe.time);
         }
     }
     true
@@ -33,11 +33,23 @@ pub(super) fn annotate(s: &crate::flutter::FlutterSession, info: &mut Value) {
     let authenticated = info["connected"] == true;
     let state = info["session"].as_str().and_then(|id| SessionID::parse_str(id).ok())
         .and_then(|id| states().lock().unwrap().get(&id).cloned());
-    let command = authenticated && s.is_terminal() && state.as_ref().is_some_and(|state|
-        state.process.negotiated(state.automation.generation()));
-    let files = authenticated && s.is_file_transfer() && info["permissions"]["files"] == true
-        && state.as_ref().is_some_and(|state|state.readiness.file_probe.lock().unwrap().as_ref()
-            .is_some_and(|(generation,_,ready)|*generation == state.automation.generation() && *ready));
+    let command = authenticated
+        && s.is_terminal()
+        && state
+            .as_ref()
+            .is_some_and(|state| state.process.negotiated(state.generation()));
+    let files = authenticated
+        && s.is_file_transfer()
+        && info["permissions"]["files"] == true
+        && state.as_ref().is_some_and(|state| {
+            state
+                .readiness
+                .file_probe
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|(generation, _, ready)| *generation == state.generation() && *ready)
+        });
     info["readiness"] = json!({"session_created":true,"authenticated":authenticated,
         "command_channel":if command {"ready"} else {"unverified"},
         "file_channel":if files {"ready"} else {"unverified"},
@@ -92,7 +104,7 @@ pub(super) fn wait(id: SessionID, original: &crate::flutter::FlutterSession,
             let bytes = uuid::Uuid::new_v4();
             let mut nonce = [0;8]; nonce.copy_from_slice(&bytes.as_bytes()[..8]);
             let probe = -((u64::from_le_bytes(nonce) & i64::MAX as u64).max(1) as i64);
-            *state.readiness.file_probe.lock().unwrap() = Some((state.automation.generation(),probe,false));
+            *state.readiness.file_probe.lock().unwrap() = Some((state.generation(), probe, false));
             let mut message = hbb_common::message_proto::Message::new();
             message.set_test_delay(hbb_common::message_proto::TestDelay {time:probe,from_client:true,last_delay:FILE_PROBE_MARKER,..Default::default()});
             session::send(&s,crate::client::Data::Message(message))?;

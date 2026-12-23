@@ -12,10 +12,65 @@ pub enum Route {
     Local,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Write,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lane {
+    Control,
+    Wait,
+    WaitIfRequested,
+    #[cfg(feature = "local")]
+    Stop,
+}
+
+pub(crate) struct Definition {
+    pub public: Value,
+    pub access: Access,
+}
+
+impl Definition {
+    pub(crate) fn new(name: &str, description: &str, read: bool, schema: Value) -> Self {
+        Self {
+            access: if read { Access::Read } else { Access::Write },
+            public: json!({"name":name,"description":description,"inputSchema":schema,
+                "annotations":{"readOnlyHint":read,"destructiveHint":!read,"openWorldHint":true}}),
+        }
+    }
+}
+
 pub struct Tool {
     pub definition: Value,
     pub route: Route,
-    pub read_only: bool,
+    pub access: Access,
+    lane: Lane,
+}
+
+pub(crate) fn request_lane(message: &Value) -> Lane {
+    if message["method"] != "tools/call" {
+        return Lane::Control;
+    }
+    match message["params"]["name"]
+        .as_str()
+        .and_then(lookup)
+        .map(|t| t.lane)
+    {
+        Some(Lane::WaitIfRequested) => {
+            if message["params"]["arguments"]["wait_ms"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+            {
+                Lane::Wait
+            } else {
+                Lane::Control
+            }
+        }
+        lane => lane.unwrap_or(Lane::Control),
+    }
 }
 
 #[derive(Default)]
@@ -25,14 +80,28 @@ struct Registry {
 }
 
 impl Registry {
-    fn register(&mut self, route: Route, definitions: Vec<Value>) {
-        for definition in definitions {
+    fn register(&mut self, route: Route, definitions: Vec<Definition>) {
+        for Definition {
+            public: definition,
+            access,
+        } in definitions
+        {
             let name = definition["name"].as_str().unwrap_or_default();
             assert!(!name.is_empty(), "Missing static MCP tool name");
             let previous = self.by_name.insert(name.into(), self.ordered.len());
             assert!(previous.is_none(), "Duplicate static MCP tool: {name}");
             self.ordered.push(Tool {
-                read_only: definition["annotations"]["readOnlyHint"] == true,
+                access,
+                lane: match name {
+                    "wait_for_event"
+                    | "wait_for_process"
+                    | "wait_for_session_ready"
+                    | "run_workspace_bundle" => Lane::Wait,
+                    "run_process" | "run_workspace_process" => Lane::WaitIfRequested,
+                    #[cfg(feature = "local")]
+                    "stop_local" => Lane::Stop,
+                    _ => Lane::Control,
+                },
                 definition,
                 route,
             });
@@ -104,7 +173,7 @@ fn tool(
     read: bool,
     props: Vec<(&str, Value)>,
     required: &[&str],
-) -> Value {
+) -> Definition {
     let mut props = props;
     let mut required = required.to_vec();
     if session {
@@ -114,11 +183,10 @@ fn tool(
         ));
         required.push("session");
     }
-    json!({"name":name,"description":description,"inputSchema":object(props,&required),
-        "annotations":{"readOnlyHint":read,"destructiveHint":!read,"openWorldHint":true}})
+    Definition::new(name, description, read, object(props, &required))
 }
 
-fn session_tools() -> Vec<Value> {
+fn session_tools() -> Vec<Definition> {
     let xy = || {
         vec![
             ("x", integer(0, 65535)),
@@ -218,7 +286,7 @@ fn session_tools() -> Vec<Value> {
         .iter()
         .filter(|tool| {
             matches!(
-                tool["name"].as_str(),
+                tool.public["name"].as_str(),
                 Some(
                     "mouse_move"
                         | "mouse_click"
@@ -230,7 +298,7 @@ fn session_tools() -> Vec<Value> {
             )
         })
         .map(|tool| {
-            let mut arguments = tool["inputSchema"].clone();
+            let mut arguments = tool.public["inputSchema"].clone();
             if let Some(properties) = arguments["properties"].as_object_mut() {
                 properties.remove("session");
             }
@@ -239,7 +307,10 @@ fn session_tools() -> Vec<Value> {
             }
             object(
                 vec![
-                    ("name", json!({"type":"string","enum":[tool["name"]]})),
+                    (
+                        "name",
+                        json!({"type":"string","enum":[tool.public["name"]]}),
+                    ),
                     ("arguments", arguments),
                     ("delay_ms", integer(0, 2000)),
                 ],
@@ -257,7 +328,7 @@ fn session_tools() -> Vec<Value> {
     tools
 }
 
-fn automation_tools() -> Vec<Value> {
+fn automation_tools() -> Vec<Definition> {
     let mut tools = Vec::new();
     tools.push(tool("run_ui_steps", "Run up to 16 native Windows UIA steps in the verified foreground window. Use only previously observed targets. Require unique text (exact by default) or automation_id. click_text uses Invoke or Toggle only. wait_uia polls read-only. Stops on the first failure or window change, without rollback. Do not batch submission or replay uncertain actions. Total budget 6500 ms.",true,false,
         vec![("steps",crate::automation::steps::schema()),("expected_window",string()),("screenshot_after",boolean()),("settle_ms",integer(0,2000)),("display",integer(0,63))], &["steps"]));
@@ -308,10 +379,10 @@ fn automation_tools() -> Vec<Value> {
     ]);
     for tool in &mut tools {
         if matches!(
-            tool["name"].as_str(),
+            tool.public["name"].as_str(),
             Some("click_text" | "invoke_ui_element" | "set_ui_value")
         ) {
-            let properties = &mut tool["inputSchema"]["properties"];
+            let properties = &mut tool.public["inputSchema"]["properties"];
             properties["return_uia"] = json!({"type":"string","enum":["full","none","diff"],"default":"full","description":"Use diff for changed, added and missing controls since the pre-action observation. Previous IDs expire. Skip the post-action UIA query with none. Target validation remains mandatory."});
             properties["return_screenshot"] = json!({"type":"string","enum":["full","none","crop"],"default":"full","description":"Crop to the target bounds observed before acting, padded by crop_padding pixels (default 32). Omit screenshot evidence with none. Never infer task success from an acknowledgement."});
             properties["crop_padding"] = integer(0,512);
@@ -322,7 +393,7 @@ fn automation_tools() -> Vec<Value> {
 }
 
 #[cfg(feature = "local")]
-fn local_tools() -> Vec<Value> {
+fn local_tools() -> Vec<Definition> {
     vec![
         tool("get_local_status", "Inspect the explicitly authorized host desktop. Requires the separate local credential; never selects a remote device.", false, true, vec![], &[]),
         tool("connect_local", "Bind the logged-in host desktop. Local control is disabled by default and needs a separate credential. Requested scopes must be granted by host policy. Keep the returned session UUID; screenshot before input.", false, false,
@@ -333,16 +404,16 @@ fn local_tools() -> Vec<Value> {
 }
 
 #[cfg(feature = "local")]
-fn apply_local_options(tools: &mut [Value]) {
+fn apply_local_options(tools: &mut [Definition]) {
     for tool in tools {
-        let name = tool["name"].as_str().unwrap_or("").to_owned();
+        let name = tool.public["name"].as_str().unwrap_or("").to_owned();
         if crate::local::input_tool(&name) {
-            tool["description"] = json!(format!("{} For a LOCAL session, operation_id and display_generation from a screenshot within 30 seconds are mandatory; keyboard operations also require expected_window. Repeated IDs never re-execute. These guards are local-only.", tool["description"].as_str().unwrap_or("")));
+            tool.public["description"] = json!(format!("{} For a LOCAL session, operation_id and display_generation from a screenshot within 30 seconds are mandatory; keyboard operations also require expected_window. Repeated IDs never re-execute. These guards are local-only.", tool.public["description"].as_str().unwrap_or("")));
         }
         if name == "screenshot" {
-            tool["description"] = json!(format!("{} Local sessions capture the explicitly bound host desktop and include display_generation and active_window for input guards.", tool["description"].as_str().unwrap_or("")));
+            tool.public["description"] = json!(format!("{} Local sessions capture the explicitly bound host desktop and include display_generation and active_window for input guards.", tool.public["description"].as_str().unwrap_or("")));
         }
-        let props = &mut tool["inputSchema"]["properties"];
+        let props = &mut tool.public["inputSchema"]["properties"];
         if crate::local::input_tool(&name) {
             props["operation_id"] = json!({"type":"string","minLength":1,"maxLength":128});
             props["display_generation"] = json!({"type":"string","minLength":1,"maxLength":128});
@@ -438,4 +509,33 @@ pub fn validate(schema: &Value, value: &Value, path: &str) -> Result<(), String>
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    #[test]
+    fn wait_lanes_preserve_dynamic_wait_and_local_stop() {
+        let lane = |name: &str, wait| {
+            request_lane(
+                &json!({"method":"tools/call","params":{"name":name,"arguments":{"wait_ms":wait}}}),
+            )
+        };
+        for name in ["run_process", "run_workspace_process"] {
+            assert_eq!(lane(name, 0), Lane::Control);
+            assert_eq!(lane(name, 1), Lane::Wait);
+        }
+        for name in [
+            "run_workspace_bundle",
+            "wait_for_process",
+            "wait_for_event",
+            "wait_for_session_ready",
+        ] {
+            assert_eq!(lane(name, 0), Lane::Wait);
+        }
+        assert_eq!(lane("get_process_status", 1), Lane::Control);
+        #[cfg(feature = "local")]
+        assert_eq!(lane("stop_local", 0), Lane::Stop);
+    }
 }
