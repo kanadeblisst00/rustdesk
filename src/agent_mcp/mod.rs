@@ -13,7 +13,10 @@ pub(crate) mod local;
 pub(crate) mod identity;
 #[cfg(all(target_os = "macos", feature = "mcp-isolated"))]
 pub(crate) mod isolated;
-#[cfg(all(target_os = "macos", not(feature = "mcp-isolated")))]
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", windows),
+    not(feature = "mcp-isolated")
+))]
 pub(crate) mod server_config;
 mod session;
 pub(crate) mod terminal;

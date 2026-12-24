@@ -780,6 +780,14 @@ fn import_config(path: &str) {
         log::info!("Empty source config, skipped");
         return;
     }
+    #[cfg(all(windows, feature = "mcp", not(feature = "mcp-isolated")))]
+    if crate::platform::is_root()
+        && Config2::file().is_file()
+        && config == load_path::<Config>(Config::file())
+    {
+        crate::agent_mcp::server_config::import_service_options(path2, &Config2::file());
+        return;
+    }
     if get_modified_time(&path) > get_modified_time(&Config::file())
         && get_modified_time(&path) < get_exe_time()
     {

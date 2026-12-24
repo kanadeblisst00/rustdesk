@@ -866,6 +866,10 @@ async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Se
     let mut cfg0 = (Config::get(), Config2::get());
     #[cfg(all(target_os = "macos", feature = "mcp", not(feature = "mcp-isolated")))]
     let active_startup = sync_done_tx.is_some() && crate::ipc::is_current_user_active();
+    // Linux starts a new user server for the active seat. The root IPC listener
+    // checks the connecting uid against that seat before replying.
+    #[cfg(all(target_os = "linux", feature = "mcp", not(feature = "mcp-isolated")))]
+    let active_startup = sync_done_tx.is_some();
     let mut synced = false;
     let mut is_root_config_empty = false;
     let mut sync_done_tx = sync_done_tx;
@@ -888,11 +892,7 @@ async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Se
                                     #[cfg(target_os = "macos")]
                                     let _chk_pk = crate::CheckIfResendPk::new();
                                     if !config.is_empty() {
-                                        #[cfg(all(
-                                            target_os = "macos",
-                                            feature = "mcp",
-                                            not(feature = "mcp-isolated")
-                                        ))]
+                                        #[cfg(all(feature = "mcp", not(feature = "mcp-isolated")))]
                                         let restore_servers = active_startup && cfg0.0 == config;
                                         if cfg0.0 != config {
                                             cfg0.0 = config.clone();
@@ -902,7 +902,6 @@ async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Se
                                         if cfg0.1 != config2 {
                                             cfg0.1 = config2.clone();
                                             #[cfg(all(
-                                                target_os = "macos",
                                                 feature = "mcp",
                                                 not(feature = "mcp-isolated")
                                             ))]
