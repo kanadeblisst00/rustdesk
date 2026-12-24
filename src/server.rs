@@ -864,6 +864,8 @@ async fn wait_until_at_console() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Sender<()>>) -> bool {
     let mut cfg0 = (Config::get(), Config2::get());
+    #[cfg(all(target_os = "macos", feature = "mcp", not(feature = "mcp-isolated")))]
+    let active_startup = sync_done_tx.is_some() && crate::ipc::is_current_user_active();
     let mut synced = false;
     let mut is_root_config_empty = false;
     let mut sync_done_tx = sync_done_tx;
@@ -886,6 +888,12 @@ async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Se
                                     #[cfg(target_os = "macos")]
                                     let _chk_pk = crate::CheckIfResendPk::new();
                                     if !config.is_empty() {
+                                        #[cfg(all(
+                                            target_os = "macos",
+                                            feature = "mcp",
+                                            not(feature = "mcp-isolated")
+                                        ))]
+                                        let restore_servers = active_startup && cfg0.0 == config;
                                         if cfg0.0 != config {
                                             cfg0.0 = config.clone();
                                             Config::set(config);
@@ -893,6 +901,20 @@ async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Se
                                         }
                                         if cfg0.1 != config2 {
                                             cfg0.1 = config2.clone();
+                                            #[cfg(all(
+                                                target_os = "macos",
+                                                feature = "mcp",
+                                                not(feature = "mcp-isolated")
+                                            ))]
+                                            let config2 = if restore_servers {
+                                                // Keep the unmodified root snapshot in cfg0 so the watcher sends the repair back.
+                                                crate::agent_mcp::server_config::restore_missing(
+                                                    &Config2::get(),
+                                                    config2,
+                                                )
+                                            } else {
+                                                config2
+                                            };
                                             Config2::set(config2);
                                             log::info!("sync config2 from root");
                                         }
