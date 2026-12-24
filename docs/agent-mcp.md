@@ -60,21 +60,6 @@ MCP HTTP 默认仍为 `127.0.0.1:59940`。可选的 IP 直连监听默认改为 
 
 打包会执行 `--mcp-identity-info` 校验原生身份、配置/IPC 路径和端口，防止 `--skip-cargo` 混入普通库。macOS 同时修改主程序文件名、Info.plist、URL scheme 并重新签名，再输出 `RustDeskMCP.app`；保持 Xcode 各依赖 target 的产品名称，避免全局覆盖 PRODUCT_NAME 使 framework 产物冲突。Windows/Linux 使用构建子进程环境 `RUSTDESK_MCP_BUILD=1` 设置 Flutter 外壳身份，不改变后续普通构建的环境。切换构建身份时应清理旧的 Flutter 构建目录，打包校验会拒绝残留的官方可执行文件。
 
-### Android 覆盖更新与服务器配置
-
-同包名 APK 要持续使用同一签名，才能覆盖安装并保留应用数据。若旧版使用了已经丢失的临时证书，请先在旧版「设置 → ID/中继服务器」中导出配置并妥善保存。卸载会删除应用数据。更换签名后的首次安装需要手动导入，此后请直接覆盖更新。
-
-两条 MCP 打包工作流共用 `tools/mcp/package_android.py`。在 GitHub Actions 中设置以下项目即可启用固定签名。
-
-| 类型 | 名称 | 内容 |
-| --- | --- | --- |
-| Secret | `MCP_ANDROID_KEYSTORE_BASE64` | 持续使用的单私钥 JKS 文件的 Base64 编码 |
-| Secret | `MCP_ANDROID_STORE_PASSWORD` | 密钥库密码 |
-| Secret | `MCP_ANDROID_KEY_PASSWORD` | 私钥密码，与密钥库密码相同时可省略 |
-| Variable | `MCP_ANDROID_CERT_SHA256` | 预期签名证书的 SHA-256 指纹，允许冒号分隔 |
-
-未设置上述项目时，工作流仍会生成临时签名测试包并告警，无法保证下次覆盖安装。配置不全、签名失败或最终 APK 的证书指纹不匹配时，打包步骤会失败。请在仓库外备份密钥库和密码。
-
 ### macOS 更新时保留权限
 
 普通 MCP 包必须持续使用同一张代码签名证书和私钥。旧的 ad-hoc 签名把应用身份绑定到构建哈希，更新后即使系统设置仍显示已授权，新程序也可能不符合旧授权的身份要求。现在缺少证书时打包会失败，不再静默退回 ad-hoc 签名。主应用与 `service` 分别固定签名标识为 `com.carriez.RustDeskMCP` 和 `com.carriez.RustDeskMCP.service`。
